@@ -1,0 +1,54 @@
+package coreutils
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"github.com/theashmonarch/echoes-of-the-drowned/internal/vfs"
+)
+
+// Process represents a virtual process visible to ps, kill, and /proc hooks.
+type Process struct {
+	PID     int
+	PPID    int
+	UID     uint32
+	User    string
+	TTY     string
+	State   string
+	Start   time.Time
+	Command string
+}
+
+// ProcessManager abstracts virtual process listing and signal delivery.
+type ProcessManager interface {
+	List(ctx context.Context) ([]Process, error)
+	Kill(ctx context.Context, pid int, signal int) error
+}
+
+// ExecContext supplies sandboxed I/O, VFS, and session state to a builtin command.
+type ExecContext struct {
+	FS       vfs.FileSystem
+	Procs    ProcessManager
+	Stdin    io.Reader
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Cwd      string
+	SetCwd   func(dir string)
+	Env      map[string]string
+	SetEnv   func(key, value string)
+	UnsetEnv func(key string)
+	UID      uint32
+	GID      uint32
+	User     string
+	Hostname string
+	History  []string
+	Now      func() time.Time
+}
+
+// DispatchBuiltin executes a curated POSIX forensics builtin by name.
+// Returns (exitCode, true) if name is a recognized builtin, or (0, false) otherwise.
+// Agent 2 implements all builtins in internal/coreutils/ and wires them here.
+func DispatchBuiltin(ctx context.Context, execCtx *ExecContext, name string, args []string) (int, bool) {
+	return 0, false
+}
