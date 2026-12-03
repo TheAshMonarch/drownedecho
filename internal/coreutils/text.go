@@ -23,14 +23,16 @@ func cmdCat(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "cat", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
 				case 'n':
 					numberLines = true
 				default:
-					writeErrf(ec, "cat: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "cat", ch)
 				}
 			}
 			continue
@@ -45,8 +47,14 @@ func cmdCat(ctx context.Context, ec *ExecContext, args []string) int {
 	exitCode := 0
 	lineNum := 1
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "cat", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "cat: %s: %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -55,7 +63,10 @@ func cmdCat(ctx context.Context, ec *ExecContext, args []string) int {
 			_, _ = ec.Stdout.Write(data)
 			continue
 		}
-		for _, line := range splitLinesRaw(data) {
+		for idx, line := range splitLinesRaw(data) {
+			if idx&1023 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			fmt.Fprintf(ec.Stdout, "%6d\t%s", lineNum, string(line))
 			lineNum++
 		}
@@ -112,6 +123,9 @@ func cmdHead(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "head", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if arg == "-n" {
 				if i+1 >= len(args) {
@@ -145,8 +159,7 @@ func cmdHead(ctx context.Context, ec *ExecContext, args []string) int {
 				dropLast = false
 				continue
 			}
-			writeErrf(ec, "head: invalid option -- '%c'\n", arg[1])
-			return 2
+			return invalidOption(ec, "head", rune(arg[1]))
 		}
 		files = append(files, arg)
 	}
@@ -159,8 +172,14 @@ func cmdHead(ctx context.Context, ec *ExecContext, args []string) int {
 	multi := len(files) > 1
 	printedAny := false
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "head", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "head: cannot open '%s' for reading: %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -191,6 +210,9 @@ func cmdHead(ctx context.Context, ec *ExecContext, args []string) int {
 			}
 		}
 		for idx := 0; idx < limit; idx++ {
+			if idx&1023 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			_, _ = ec.Stdout.Write(lines[idx])
 		}
 	}
@@ -208,6 +230,9 @@ func cmdTail(ctx context.Context, ec *ExecContext, args []string) int {
 		if parseFlags && arg == "--" {
 			parseFlags = false
 			continue
+		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "tail", arg)
 		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if arg == "-n" {
@@ -242,8 +267,7 @@ func cmdTail(ctx context.Context, ec *ExecContext, args []string) int {
 				fromLine = false
 				continue
 			}
-			writeErrf(ec, "tail: invalid option -- '%c'\n", arg[1])
-			return 2
+			return invalidOption(ec, "tail", rune(arg[1]))
 		}
 		files = append(files, arg)
 	}
@@ -256,8 +280,14 @@ func cmdTail(ctx context.Context, ec *ExecContext, args []string) int {
 	multi := len(files) > 1
 	printedAny := false
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "tail", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "tail: cannot open '%s' for reading: %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -292,6 +322,9 @@ func cmdTail(ctx context.Context, ec *ExecContext, args []string) int {
 			}
 		}
 		for idx := start; idx < len(lines); idx++ {
+			if (idx-start)&1023 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			_, _ = ec.Stdout.Write(lines[idx])
 		}
 	}
@@ -318,6 +351,9 @@ func cmdGrep(ctx context.Context, ec *ExecContext, args []string) int {
 		if parseFlags && arg == "--" {
 			parseFlags = false
 			continue
+		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "grep", arg)
 		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
@@ -347,8 +383,7 @@ func cmdGrep(ctx context.Context, ec *ExecContext, args []string) int {
 						return 2
 					}
 				default:
-					writeErrf(ec, "grep: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "grep", rune(ch))
 				}
 			}
 			continue
@@ -413,14 +448,23 @@ func cmdGrep(ctx context.Context, ec *ExecContext, args []string) int {
 	hadError := false
 
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if f == "-" {
 			data, err := readInputSource(ctx, ec, "grep", "-")
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctxExitCode(ctx)
+				}
 				writeErrf(ec, "grep: %s\n", formatVFSError(err))
 				hadError = true
 				continue
 			}
-			m := grepBytes(ec, "(standard input)", data, showFilename, opts, matchesAny)
+			m := grepBytes(ctx, ec, "(standard input)", data, showFilename, opts, matchesAny)
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			totalMatched += m
 			continue
 		}
@@ -434,17 +478,20 @@ func cmdGrep(ctx context.Context, ec *ExecContext, args []string) int {
 			continue
 		}
 		m, fileErr := grepPath(ctx, ec, f, resolved, showFilename, opts, matchesAny)
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		totalMatched += m
 		if fileErr {
 			hadError = true
 		}
 	}
 
-	if hadError && totalMatched == 0 {
-		return 1
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
 	}
 	if hadError {
-		return 1
+		return 2
 	}
 	if totalMatched > 0 {
 		return 0
@@ -453,8 +500,14 @@ func cmdGrep(ctx context.Context, ec *ExecContext, args []string) int {
 }
 
 func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath string, showFilename bool, opts grepOpts, matchFn func(string) bool) (int, bool) {
+	if ctx.Err() != nil {
+		return 0, true
+	}
 	info, err := ec.FS.Stat(ctx, resolvedPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, true
+		}
 		writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(err))
 		return 0, true
 	}
@@ -463,8 +516,15 @@ func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 			writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrIsDir))
 			return 0, true
 		}
+		if !hasPerm(info, ec.UID, ec.GID, 4) {
+			writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrPermission))
+			return 0, true
+		}
 		entries, err := ec.FS.ReadDir(ctx, resolvedPath)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, true
+			}
 			writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(err))
 			return 0, true
 		}
@@ -474,6 +534,9 @@ func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 		total := 0
 		hadErr := false
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				return total, true
+			}
 			if e.Name == "." || e.Name == ".." || e.Type == vfs.NodeSymlink {
 				continue
 			}
@@ -484,28 +547,44 @@ func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 			if fErr {
 				hadErr = true
 			}
+			if ctx.Err() != nil {
+				return total, true
+			}
 		}
 		return total, hadErr
 	}
 
+	if !hasPerm(info, ec.UID, ec.GID, 4) {
+		writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrPermission))
+		return 0, true
+	}
 	rc, err := ec.FS.Open(ctx, resolvedPath, openReadOnly, 0)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, true
+		}
 		writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(err))
 		return 0, true
 	}
 	defer rc.Close()
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(rc); err != nil {
+	data, err := readAllContext(ctx, rc)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, true
+		}
 		writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(err))
 		return 0, true
 	}
-	return grepBytes(ec, displayPath, buf.Bytes(), showFilename, opts, matchFn), false
+	return grepBytes(ctx, ec, displayPath, data, showFilename, opts, matchFn), false
 }
 
-func grepBytes(ec *ExecContext, label string, data []byte, showFilename bool, opts grepOpts, matchFn func(string) bool) int {
+func grepBytes(ctx context.Context, ec *ExecContext, label string, data []byte, showFilename bool, opts grepOpts, matchFn func(string) bool) int {
 	lines := splitLines(data)
 	count := 0
 	for idx, line := range lines {
+		if idx&255 == 0 && ctx.Err() != nil {
+			return count
+		}
 		if matchFn(line) {
 			count++
 			if !opts.countOnly {
@@ -598,6 +677,9 @@ func cmdSort(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "sort", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
@@ -608,8 +690,7 @@ func cmdSort(ctx context.Context, ec *ExecContext, args []string) int {
 				case 'u':
 					unique = true
 				default:
-					writeErrf(ec, "sort: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "sort", ch)
 				}
 			}
 			continue
@@ -620,6 +701,9 @@ func cmdSort(ctx context.Context, ec *ExecContext, args []string) int {
 	data, code := readAllInputs(ctx, ec, "sort", files)
 	if code != 0 {
 		return code
+	}
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
 	}
 	lines := splitLines(data)
 	if len(lines) == 0 {
@@ -632,6 +716,9 @@ func cmdSort(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	entries := make([]sortEntry, len(lines))
 	for i, l := range lines {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		var val float64
 		if numeric {
 			val = parseLeadingFloat(l)
@@ -664,6 +751,9 @@ func cmdSort(ctx context.Context, ec *ExecContext, args []string) int {
 	})
 
 	for i, e := range entries {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if unique && i > 0 {
 			prev := entries[i-1]
 			if numeric {
@@ -722,6 +812,9 @@ func cmdUniq(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "uniq", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
@@ -732,8 +825,7 @@ func cmdUniq(ctx context.Context, ec *ExecContext, args []string) int {
 				case 'u':
 					onlyUnique = true
 				default:
-					writeErrf(ec, "uniq: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "uniq", ch)
 				}
 			}
 			continue
@@ -752,6 +844,9 @@ func cmdUniq(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	data, err := readInputSource(ctx, ec, "uniq", src)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "uniq: %s: %s\n", src, formatVFSError(err))
 		return 1
 	}
@@ -781,6 +876,9 @@ func cmdUniq(ctx context.Context, ec *ExecContext, args []string) int {
 	cur := lines[0]
 	count := 1
 	for i := 1; i < len(lines); i++ {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if lines[i] == cur {
 			count++
 		} else {
@@ -811,6 +909,9 @@ func cmdCut(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "cut", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				ch := arg[j]
@@ -840,8 +941,7 @@ func cmdCut(ctx context.Context, ec *ExecContext, args []string) int {
 				case 's':
 					suppressNoDelim = true
 				default:
-					writeErrf(ec, "cut: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "cut", rune(ch))
 				}
 			}
 			continue
@@ -869,13 +969,22 @@ func cmdCut(ctx context.Context, ec *ExecContext, args []string) int {
 
 	exitCode := 0
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "cut", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "cut: %s: %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue
 		}
-		for _, line := range splitLines(data) {
+		for idx, line := range splitLines(data) {
+			if idx&1023 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			if !strings.Contains(line, delim) {
 				if !suppressNoDelim {
 					fmt.Fprintln(ec.Stdout, line)
@@ -884,8 +993,8 @@ func cmdCut(ctx context.Context, ec *ExecContext, args []string) int {
 			}
 			parts := strings.Split(line, delim)
 			var out []string
-			for idx, part := range parts {
-				if isFieldSelected(idx+1, ranges) {
+			for pIdx, part := range parts {
+				if isFieldSelected(pIdx+1, ranges) {
 					out = append(out, part)
 				}
 			}
@@ -962,6 +1071,9 @@ func cmdWc(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "wc", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
@@ -972,8 +1084,7 @@ func cmdWc(ctx context.Context, ec *ExecContext, args []string) int {
 				case 'c':
 					showBytes = true
 				default:
-					writeErrf(ec, "wc: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "wc", ch)
 				}
 			}
 			continue
@@ -1029,6 +1140,9 @@ func cmdWc(ctx context.Context, ec *ExecContext, args []string) int {
 	if len(files) == 0 {
 		data, err := readInputSource(ctx, ec, "wc", "-")
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "wc: %s\n", formatVFSError(err))
 			return 1
 		}
@@ -1042,8 +1156,14 @@ func cmdWc(ctx context.Context, ec *ExecContext, args []string) int {
 	exitCode := 0
 	var totalL, totalW, totalC int
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "wc", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "wc: %s: %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue

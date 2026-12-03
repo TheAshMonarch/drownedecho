@@ -99,6 +99,23 @@ func writeErrf(ec *ExecContext, format string, args ...any) {
 	fmt.Fprintf(ec.Stderr, format, args...)
 }
 
+func invalidOption(ec *ExecContext, cmd string, ch rune) int {
+	writeErrf(ec, "%s: invalid option -- '%c'\nTry '%s --help' for more information.\n", cmd, ch, cmd)
+	return 2
+}
+
+func unrecognizedOption(ec *ExecContext, cmd, opt string) int {
+	writeErrf(ec, "%s: unrecognized option '%s'\nTry '%s --help' for more information.\n", cmd, opt, cmd)
+	return 2
+}
+
+func ctxExitCode(ctx context.Context) int {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return 130
+	}
+	return 1
+}
+
 func requireFS(ec *ExecContext, cmd string) bool {
 	if ec.FS == nil {
 		writeErrf(ec, "%s: filesystem unavailable\n", cmd)
@@ -107,10 +124,38 @@ func requireFS(ec *ExecContext, cmd string) bool {
 	return true
 }
 
+// readAllContext reads all bytes from r while checking ctx cancellation between chunks.
+func readAllContext(ctx context.Context, r io.Reader) ([]byte, error) {
+	var buf bytes.Buffer
+	chunk := make([]byte, 32*1024)
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		n, err := r.Read(chunk)
+		if n > 0 {
+			buf.Write(chunk[:n])
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf.Bytes(), nil
+			}
+			return nil, err
+		}
+	}
+}
+
 // readInputSource reads bytes from either stdin (when name == "-" or empty) or a VFS file.
 func readInputSource(ctx context.Context, ec *ExecContext, cmd, name string) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if name == "" || name == "-" {
-		return io.ReadAll(ec.Stdin)
+		return readAllContext(ctx, ec.Stdin)
 	}
 	if ec.FS == nil {
 		return nil, errors.New("filesystem unavailable")
@@ -126,19 +171,25 @@ func readInputSource(ctx context.Context, ec *ExecContext, cmd, name string) ([]
 	if info.Type == vfs.NodeDir {
 		return nil, vfs.ErrIsDir
 	}
+	if !hasPerm(info, ec.UID, ec.GID, 4) {
+		return nil, vfs.ErrPermission
+	}
 	rc, err := ec.FS.Open(ctx, resolved, openReadOnly, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	return readAllContext(ctx, rc)
 }
 
 // readAllInputs reads and concatenates multiple file arguments or stdin when args is empty.
 func readAllInputs(ctx context.Context, ec *ExecContext, cmd string, files []string) ([]byte, int) {
 	if len(files) == 0 {
-		data, err := io.ReadAll(ec.Stdin)
+		data, err := readAllContext(ctx, ec.Stdin)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctxExitCode(ctx)
+			}
 			writeErrf(ec, "%s: %s\n", cmd, formatVFSError(err))
 			return nil, 1
 		}
@@ -147,8 +198,14 @@ func readAllInputs(ctx context.Context, ec *ExecContext, cmd string, files []str
 	var buf bytes.Buffer
 	exitCode := 0
 	for _, f := range files {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, cmd, f)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctxExitCode(ctx)
+			}
 			writeErrf(ec, "%s: %s: %s\n", cmd, f, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -156,6 +213,154 @@ func readAllInputs(ctx context.Context, ec *ExecContext, cmd string, files []str
 		buf.Write(data)
 	}
 	return buf.Bytes(), exitCode
+}
+
+type groupEntry struct {
+	gid     uint32
+	name    string
+	members []string
+}
+
+type identityDB struct {
+	users            map[uint32]string
+	uidByName        map[string]uint32
+	primaryGIDByName map[string]uint32
+	groups           map[uint32]string
+	gidByName        map[string]uint32
+	groupList        []groupEntry
+}
+
+func readVFSOptional(ctx context.Context, ec *ExecContext, p string) ([]byte, bool) {
+	if ec == nil || ec.FS == nil {
+		return nil, false
+	}
+	info, err := ec.FS.Stat(ctx, p)
+	if err != nil || info.Type == vfs.NodeDir || !hasPerm(info, ec.UID, ec.GID, 4) {
+		return nil, false
+	}
+	rc, err := ec.FS.Open(ctx, p, openReadOnly, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer rc.Close()
+	data, err := readAllContext(ctx, rc)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+func loadIdentityDB(ctx context.Context, ec *ExecContext) *identityDB {
+	db := &identityDB{
+		users:            make(map[uint32]string),
+		uidByName:        make(map[string]uint32),
+		primaryGIDByName: make(map[string]uint32),
+		groups:           make(map[uint32]string),
+		gidByName:        make(map[string]uint32),
+	}
+	if passwdData, ok := readVFSOptional(ctx, ec, "/etc/passwd"); ok {
+		for _, line := range splitLines(passwdData) {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 4 || parts[0] == "" {
+				continue
+			}
+			uid64, err1 := strconv.ParseUint(parts[2], 10, 32)
+			gid64, err2 := strconv.ParseUint(parts[3], 10, 32)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			uid := uint32(uid64)
+			gid := uint32(gid64)
+			if _, exists := db.users[uid]; !exists {
+				db.users[uid] = parts[0]
+			}
+			if _, exists := db.uidByName[parts[0]]; !exists {
+				db.uidByName[parts[0]] = uid
+				db.primaryGIDByName[parts[0]] = gid
+			}
+		}
+	}
+	if groupData, ok := readVFSOptional(ctx, ec, "/etc/group"); ok {
+		for _, line := range splitLines(groupData) {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 3 || parts[0] == "" {
+				continue
+			}
+			gid64, err := strconv.ParseUint(parts[2], 10, 32)
+			if err != nil {
+				continue
+			}
+			gid := uint32(gid64)
+			if _, exists := db.groups[gid]; !exists {
+				db.groups[gid] = parts[0]
+			}
+			if _, exists := db.gidByName[parts[0]]; !exists {
+				db.gidByName[parts[0]] = gid
+			}
+			var members []string
+			if len(parts) >= 4 && parts[3] != "" {
+				for _, m := range strings.Split(parts[3], ",") {
+					m = strings.TrimSpace(m)
+					if m != "" {
+						members = append(members, m)
+					}
+				}
+			}
+			db.groupList = append(db.groupList, groupEntry{
+				gid:     gid,
+				name:    parts[0],
+				members: members,
+			})
+		}
+	}
+	return db
+}
+
+func (db *identityDB) userName(ec *ExecContext, uid uint32) string {
+	if db != nil {
+		if name, ok := db.users[uid]; ok {
+			return name
+		}
+	}
+	return effectiveUserName(ec, uid)
+}
+
+func (db *identityDB) groupName(ec *ExecContext, gid uint32) string {
+	if db != nil {
+		if name, ok := db.groups[gid]; ok {
+			return name
+		}
+	}
+	return effectiveGroupName(ec, gid)
+}
+
+func (db *identityDB) groupsForUser(ec *ExecContext, uname string, primaryGID uint32) []groupEntry {
+	res := []groupEntry{{gid: primaryGID, name: db.groupName(ec, primaryGID)}}
+	if db == nil || uname == "" {
+		return res
+	}
+	seen := map[uint32]bool{primaryGID: true}
+	for _, g := range db.groupList {
+		if seen[g.gid] {
+			continue
+		}
+		for _, m := range g.members {
+			if m == uname {
+				res = append(res, groupEntry{gid: g.gid, name: g.name})
+				seen[g.gid] = true
+				break
+			}
+		}
+	}
+	return res
 }
 
 // effectiveUserName returns the user display name for UID.

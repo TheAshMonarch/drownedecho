@@ -15,13 +15,13 @@ import (
 )
 
 type mockVFS struct {
-	mu      sync.RWMutex
-	root    *vfs.Inode
-	nextID  uint64
-	uid     uint32
-	gid     uint32
-	hooks   map[string]func() []byte
-	now     time.Time
+	mu     sync.RWMutex
+	root   *vfs.Inode
+	nextID uint64
+	uid    uint32
+	gid    uint32
+	hooks  map[string]func() []byte
+	now    time.Time
 }
 
 func newMockVFS(uid, gid uint32) *mockVFS {
@@ -231,7 +231,12 @@ func (m *mockVFS) resolveLocked(p string, followLast bool) (*vfs.Inode, error) {
 	}
 }
 
-func (m *mockVFS) Stat(_ context.Context, p string) (*vfs.Inode, error) {
+func (m *mockVFS) Stat(ctx context.Context, p string) (*vfs.Inode, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n, err := m.resolveLocked(p, true)
@@ -247,7 +252,12 @@ func (m *mockVFS) Stat(_ context.Context, p string) (*vfs.Inode, error) {
 	return cp, nil
 }
 
-func (m *mockVFS) Lstat(_ context.Context, p string) (*vfs.Inode, error) {
+func (m *mockVFS) Lstat(ctx context.Context, p string) (*vfs.Inode, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n, err := m.resolveLocked(p, false)
@@ -257,7 +267,12 @@ func (m *mockVFS) Lstat(_ context.Context, p string) (*vfs.Inode, error) {
 	return cloneInode(n), nil
 }
 
-func (m *mockVFS) ReadDir(_ context.Context, p string) ([]*vfs.Inode, error) {
+func (m *mockVFS) ReadDir(ctx context.Context, p string) ([]*vfs.Inode, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n, err := m.resolveLocked(p, true)
@@ -284,7 +299,12 @@ type mockFile struct {
 func (mockFile) Write(p []byte) (int, error) { return 0, vfs.ErrReadOnly }
 func (mockFile) Close() error                { return nil }
 
-func (m *mockVFS) Open(_ context.Context, p string, _ int, _ fs.FileMode) (io.ReadWriteCloser, error) {
+func (m *mockVFS) Open(ctx context.Context, p string, _ int, _ fs.FileMode) (io.ReadWriteCloser, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n, err := m.resolveLocked(p, true)
@@ -337,7 +357,12 @@ func (m *mockVFS) Mkdir(_ context.Context, p string, perm fs.FileMode) error {
 	return nil
 }
 
-func (m *mockVFS) Chmod(_ context.Context, p string, mode fs.FileMode) error {
+func (m *mockVFS) Chmod(ctx context.Context, p string, mode fs.FileMode) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, err := m.resolveLocked(p, true)
@@ -403,7 +428,12 @@ type mockProcessManager struct {
 	uid    uint32
 }
 
-func (pm *mockProcessManager) List(_ context.Context) ([]Process, error) {
+func (pm *mockProcessManager) List(ctx context.Context) ([]Process, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	out := make([]Process, len(pm.procs))
@@ -411,7 +441,12 @@ func (pm *mockProcessManager) List(_ context.Context) ([]Process, error) {
 	return out, nil
 }
 
-func (pm *mockProcessManager) Kill(_ context.Context, pid int, signal int) error {
+func (pm *mockProcessManager) Kill(ctx context.Context, pid int, signal int) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	for i, p := range pm.procs {
@@ -457,10 +492,14 @@ func newTestExecContext(fsys vfs.FileSystem, stdin string) (*ExecContext, *bytes
 }
 
 func runBuiltin(ec *ExecContext, name string, args ...string) (stdout, stderr string, code int, ok bool) {
+	return runBuiltinCtx(context.Background(), ec, name, args...)
+}
+
+func runBuiltinCtx(ctx context.Context, ec *ExecContext, name string, args ...string) (stdout, stderr string, code int, ok bool) {
 	outBuf := ec.Stdout.(*bytes.Buffer)
 	errBuf := ec.Stderr.(*bytes.Buffer)
 	outBuf.Reset()
 	errBuf.Reset()
-	code, ok = DispatchBuiltin(context.Background(), ec, name, args)
+	code, ok = DispatchBuiltin(ctx, ec, name, args)
 	return outBuf.String(), errBuf.String(), code, ok
 }

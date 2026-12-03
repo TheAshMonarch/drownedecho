@@ -9,6 +9,7 @@ func setupTextFS(uid, gid uint32) *mockVFS {
 	m := newMockVFS(uid, gid)
 	m.addDir("/logs", 0755, 0, 0)
 	m.addDir("/logs/sub", 0755, 0, 0)
+	m.addDir("/logs/private", 0700, 0, 0)
 	m.addFile("/logs/a.txt", []byte("alpha\nbeta\ngamma\n"), 0644, 0, 0)
 	m.addFile("/logs/b.txt", []byte("one\ntwo"), 0644, 0, 0)
 	m.addFile("/logs/nums.txt", []byte("10\n2\n100\n2\n20\n"), 0644, 0, 0)
@@ -17,6 +18,9 @@ func setupTextFS(uid, gid uint32) *mockVFS {
 	m.addFile("/logs/app.log", []byte("INFO boot\nError: timeout\nwarn: retry\nERROR: fatal\n"), 0644, 0, 0)
 	m.addFile("/logs/sub/deep.log", []byte("Error: deep\n"), 0644, 0, 0)
 	m.addFile("/logs/secret.txt", []byte("topsecret\n"), 0600, 0, 0)
+	m.addFile("/logs/locked.txt", []byte("locked\n"), 0000, 1000, 1000)
+	m.addFile("/logs/private/inside.txt", []byte("hidden\n"), 0644, 0, 0)
+	m.addSymlink("/logs/link.txt", "/logs/a.txt")
 	return m
 }
 
@@ -31,11 +35,14 @@ func TestCat(t *testing.T) {
 		wantCode int
 	}{
 		{name: "single file", args: []string{"/logs/a.txt"}, wantOut: "alpha\nbeta\ngamma\n", wantCode: 0},
+		{name: "follows symlink", args: []string{"/logs/link.txt"}, wantOut: "alpha\nbeta\ngamma\n", wantCode: 0},
 		{name: "stdin", stdin: "piped\n", args: nil, wantOut: "piped\n", wantCode: 0},
 		{name: "-n multi file", args: []string{"-n", "/logs/b.txt", "/logs/a.txt"}, wantOut: "     1\tone\n     2\ttwo     3\talpha\n     4\tbeta\n     5\tgamma\n", wantCode: 0},
 		{name: "directory error", args: []string{"/logs"}, wantErr: "Is a directory", wantCode: 1},
 		{name: "missing file", args: []string{"/logs/missing"}, wantErr: "No such file or directory", wantCode: 1},
 		{name: "permission denied", uid: 1000, gid: 1000, args: []string{"/logs/secret.txt"}, wantErr: "Permission denied", wantCode: 1},
+		{name: "0000 owned file denied", uid: 1000, gid: 1000, args: []string{"/logs/locked.txt"}, wantErr: "cat: /logs/locked.txt: Permission denied", wantCode: 1},
+		{name: "unreadable parent dir", uid: 1000, gid: 1000, args: []string{"/logs/private/inside.txt"}, wantErr: "cat: /logs/private/inside.txt: Permission denied", wantCode: 1},
 		{name: "invalid flag", args: []string{"-z"}, wantErr: "invalid option", wantCode: 2},
 	}
 	for _, tc := range tests {
@@ -135,6 +142,7 @@ func TestTail(t *testing.T) {
 func TestGrep(t *testing.T) {
 	tests := []struct {
 		name     string
+		uid, gid uint32
 		stdin    string
 		args     []string
 		wantOut  string
@@ -148,14 +156,20 @@ func TestGrep(t *testing.T) {
 		{name: "-E extended alternation", args: []string{"-E", "INFO|warn", "/logs/app.log"}, wantOut: "INFO boot\nwarn: retry\n", wantCode: 0},
 		{name: "BRE pipe literal", args: []string{"INFO|warn", "/logs/app.log"}, wantOut: "", wantCode: 1},
 		{name: "-r recursive", args: []string{"-rn", "Error", "/logs/sub"}, wantOut: "/logs/sub/deep.log:1:Error: deep\n", wantCode: 0},
+		{name: "multi file prefix", args: []string{"alpha", "/logs/a.txt", "/logs/b.txt"}, wantOut: "/logs/a.txt:alpha\n", wantCode: 0},
+		{name: "missing file exit 2", args: []string{"alpha", "/logs/missing"}, wantErr: "grep: /logs/missing: No such file or directory", wantCode: 2},
+		{name: "match plus missing file exit 2", args: []string{"alpha", "/logs/a.txt", "/logs/missing"}, wantOut: "/logs/a.txt:alpha\n", wantErr: "grep: /logs/missing: No such file or directory", wantCode: 2},
+		{name: "permission denied exit 2", uid: 1000, gid: 1000, args: []string{"locked", "/logs/locked.txt"}, wantErr: "grep: /logs/locked.txt: Permission denied", wantCode: 2},
 		{name: "stdin pipe", stdin: "foo\nbar\nbaz\n", args: []string{"^ba"}, wantOut: "bar\nbaz\n", wantCode: 0},
-		{name: "dir without -r", args: []string{"Error", "/logs"}, wantErr: "Is a directory", wantCode: 1},
+		{name: "dir without -r", args: []string{"Error", "/logs"}, wantErr: "Is a directory", wantCode: 2},
 		{name: "invalid regex", args: []string{"-E", "[unclosed", "/logs/app.log"}, wantErr: "invalid regular expression", wantCode: 2},
 		{name: "missing pattern", args: nil, wantErr: "usage", wantCode: 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ec, _, _ := newTestExecContext(setupTextFS(0, 0), tc.stdin)
+			ec, _, _ := newTestExecContext(setupTextFS(tc.uid, tc.gid), tc.stdin)
+			ec.UID = tc.uid
+			ec.GID = tc.gid
 			out, errOut, code, ok := runBuiltin(ec, "grep", tc.args...)
 			if !ok {
 				t.Fatalf("grep not recognized")

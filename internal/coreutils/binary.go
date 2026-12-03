@@ -20,6 +20,9 @@ func cmdStrings(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "strings", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if arg == "-n" {
 				if i+1 >= len(args) {
@@ -53,8 +56,7 @@ func cmdStrings(ctx context.Context, ec *ExecContext, args []string) int {
 				minLen = v
 				continue
 			}
-			writeErrf(ec, "strings: invalid option -- '%c'\n", arg[1])
-			return 2
+			return invalidOption(ec, "strings", rune(arg[1]))
 		}
 		files = append(files, arg)
 	}
@@ -65,8 +67,14 @@ func cmdStrings(ctx context.Context, ec *ExecContext, args []string) int {
 
 	exitCode := 0
 	for _, f := range files {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		data, err := readInputSource(ctx, ec, "strings", f)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "strings: '%s': %s\n", f, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -78,7 +86,10 @@ func cmdStrings(ctx context.Context, ec *ExecContext, args []string) int {
 			}
 			run = run[:0]
 		}
-		for _, b := range data {
+		for idx, b := range data {
+			if idx&4095 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			if (b >= 0x20 && b <= 0x7e) || b == '\t' {
 				run = append(run, b)
 			} else {
@@ -102,6 +113,9 @@ func cmdXxd(ctx context.Context, ec *ExecContext, args []string) int {
 		if parseFlags && arg == "--" {
 			parseFlags = false
 			continue
+		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "xxd", arg)
 		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
@@ -129,8 +143,7 @@ func cmdXxd(ctx context.Context, ec *ExecContext, args []string) int {
 					hasLen = true
 					maxLen = v
 				default:
-					writeErrf(ec, "xxd: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "xxd", rune(ch))
 				}
 			}
 			continue
@@ -149,6 +162,9 @@ func cmdXxd(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	data, err := readInputSource(ctx, ec, "xxd", src)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "xxd: %s: %s\n", src, formatVFSError(err))
 		return 1
 	}
@@ -159,6 +175,9 @@ func cmdXxd(ctx context.Context, ec *ExecContext, args []string) int {
 
 	if plain {
 		for offset := 0; offset < len(data); offset += 30 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			end := offset + 30
 			if end > len(data) {
 				end = len(data)
@@ -169,6 +188,9 @@ func cmdXxd(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 
 	for offset := 0; offset < len(data); offset += 16 {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		end := offset + 16
 		if end > len(data) {
 			end = len(data)
@@ -207,14 +229,16 @@ func cmdBase64(ctx context.Context, ec *ExecContext, args []string) int {
 			decode = true
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "base64", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
 				case 'd', 'D':
 					decode = true
 				default:
-					writeErrf(ec, "base64: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "base64", ch)
 				}
 			}
 			continue
@@ -233,6 +257,9 @@ func cmdBase64(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	data, err := readInputSource(ctx, ec, "base64", src)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "base64: %s: %s\n", src, formatVFSError(err))
 		return 1
 	}
@@ -253,6 +280,9 @@ func cmdBase64(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	encoded := base64.StdEncoding.EncodeToString(data)
 	for i := 0; i < len(encoded); i += 76 {
+		if i&4095 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		end := i + 76
 		if end > len(encoded) {
 			end = len(encoded)

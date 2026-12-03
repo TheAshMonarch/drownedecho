@@ -12,12 +12,16 @@ func setupNavFS(uid, gid uint32) *mockVFS {
 	m.addDir("/home/forensics/sub", 0755, 1000, 1000)
 	m.addDir("/root", 0700, 0, 0)
 	m.addDir("/var/log", 0755, 0, 0)
+	m.addDir("/opt/telemetry/vault", 0755, 1001, 1001)
+	m.addFile("/opt/telemetry/vault/key.txt", []byte("vault-key\n"), 0644, 1001, 1001)
 	m.addFile("/var/log/auth.log", []byte("login failed\n"), 0644, 0, 0)
 	m.addFile("/var/log/.hidden.log", []byte("secret\n"), 0600, 0, 0)
 	m.addFile("/home/forensics/notes.txt", []byte("hello world"), 0644, 1000, 1000)
+	m.addFile("/home/forensics/locked.txt", []byte("mine\n"), 0000, 1000, 1000)
 	m.addFile("/home/forensics/sub/clue.bin", []byte{0x00, 0x01, 0x02}, 0640, 1000, 1000)
 	m.addFile("/root/flag.txt", []byte("FLAG{test}\n"), 0600, 0, 0)
 	m.addSymlink("/home/forensics/loglink", "/var/log/auth.log")
+	m.addSymlink("/home/forensics/dirlink", "/opt/telemetry/vault")
 	m.addSymlink("/home/forensics/loopA", "/home/forensics/loopB")
 	m.addSymlink("/home/forensics/loopB", "/home/forensics/loopA")
 	return m
@@ -157,6 +161,14 @@ func TestLs(t *testing.T) {
 			cwd:        "/home/forensics",
 			args:       []string{"-l", "loglink"},
 			wantSubstr: []string{"lrwxrwxrwx", "loglink -> /var/log/auth.log"},
+			wantCode:   0,
+		},
+		{
+			name:       "-l symlink to directory stays link",
+			cwd:        "/home/forensics",
+			args:       []string{"-l", "dirlink"},
+			wantSubstr: []string{"lrwxrwxrwx", "dirlink -> /opt/telemetry/vault"},
+			omitSubstr: []string{"key.txt"},
 			wantCode:   0,
 		},
 		{
@@ -328,7 +340,14 @@ func TestFind(t *testing.T) {
 			name:     "type l",
 			cwd:      "/home/forensics",
 			args:     []string{".", "-type", "l"},
-			wantOut:  "./loglink\n./loopA\n./loopB\n",
+			wantOut:  "./dirlink\n./loglink\n./loopA\n./loopB\n",
+			wantCode: 0,
+		},
+		{
+			name:     "does not follow dir symlinks",
+			cwd:      "/home/forensics",
+			args:     []string{".", "-name", "key.txt"},
+			wantOut:  "",
 			wantCode: 0,
 		},
 		{
@@ -379,6 +398,9 @@ func TestFind(t *testing.T) {
 			}
 			if tc.wantOut != "" && out != tc.wantOut {
 				t.Fatalf("got stdout %q, want %q", out, tc.wantOut)
+			}
+			if tc.name == "does not follow dir symlinks" && out != "" {
+				t.Fatalf("expected empty stdout, got %q", out)
 			}
 			if tc.wantErr != "" && !strings.Contains(errOut, tc.wantErr) {
 				t.Fatalf("got stderr %q, want substr %q", errOut, tc.wantErr)
@@ -444,6 +466,15 @@ func TestChmod(t *testing.T) {
 			args:     []string{"644", "/var/log/auth.log"},
 			wantErr:  "Permission denied",
 			wantCode: 1,
+		},
+		{
+			name:     "owned 0000 file succeeds",
+			uid:      1000,
+			gid:      1000,
+			args:     []string{"600", "/home/forensics/locked.txt"},
+			target:   "/home/forensics/locked.txt",
+			wantPerm: 0600,
+			wantCode: 0,
 		},
 	}
 	for _, tc := range tests {
@@ -565,5 +596,45 @@ func TestChown(t *testing.T) {
 				t.Fatalf("stderr %q missing %q", errOut, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLsPasswdGroupResolution(t *testing.T) {
+	m := setupNavFS(1000, 1000)
+	m.addFile("/etc/passwd", []byte("root:x:0:0:root:/root:/bin/sh\ninvestigator:x:1000:1000::/home/investigator:/bin/sh\nsonar_svc:x:1001:1001::/opt/telemetry:/bin/false\n"), 0644, 0, 0)
+	m.addFile("/etc/group", []byte("root:x:0:\ninvestigator:x:1000:\nsonar_svc:x:1001:investigator\n"), 0644, 0, 0)
+	m.addFile("/opt/telemetry/vault/unknown.bin", []byte("x"), 0644, 2042, 2043)
+
+	ec, _, _ := newTestExecContext(m, "")
+	ec.UID = 1000
+	ec.GID = 1000
+	ec.User = "investigator"
+
+	out, errOut, code, _ := runBuiltin(ec, "ls", "-l", "/opt/telemetry/vault")
+	if code != 0 {
+		t.Fatalf("ls -l failed: code=%d stderr=%q", code, errOut)
+	}
+	for _, want := range []string{"sonar_svc", "2042", "2043"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("ls -l output %q missing %q", out, want)
+		}
+	}
+
+	out, errOut, code, _ = runBuiltin(ec, "ls", "-l", "/home/forensics/notes.txt")
+	if code != 0 {
+		t.Fatalf("ls -l notes.txt failed: code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "investigator") {
+		t.Fatalf("ls -l output %q expected resolved owner investigator", out)
+	}
+}
+
+func TestCdNilSetCwd(t *testing.T) {
+	ec, _, _ := newTestExecContext(setupNavFS(0, 0), "")
+	ec.SetCwd = nil
+	ec.Cwd = "/"
+	_, errOut, code, _ := runBuiltin(ec, "cd", "/var/log")
+	if code != 0 || errOut != "" {
+		t.Fatalf("cd with nil SetCwd failed: code=%d stderr=%q", code, errOut)
 	}
 }

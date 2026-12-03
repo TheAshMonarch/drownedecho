@@ -13,17 +13,22 @@ import (
 	"github.com/theashmonarch/echoes-of-the-drowned/internal/vfs"
 )
 
-func cmdPwd(_ context.Context, ec *ExecContext, args []string) int {
+func cmdPwd(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			break
 		}
+		if strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "pwd", arg)
+		}
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				if ch != 'L' && ch != 'P' {
-					writeErrf(ec, "pwd: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "pwd", ch)
 				}
 			}
 			continue
@@ -35,6 +40,9 @@ func cmdPwd(_ context.Context, ec *ExecContext, args []string) int {
 }
 
 func cmdCd(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	if !requireFS(ec, "cd") {
 		return 1
 	}
@@ -42,16 +50,25 @@ func cmdCd(ctx context.Context, ec *ExecContext, args []string) int {
 	printDir := false
 
 	idx := 0
-	if idx < len(args) && args[idx] == "--" {
-		idx++
-	} else if idx < len(args) && strings.HasPrefix(args[idx], "-") && len(args[idx]) > 1 {
-		for _, ch := range args[idx][1:] {
-			if ch != 'L' && ch != 'P' {
-				writeErrf(ec, "cd: invalid option -- '%c'\n", ch)
-				return 2
-			}
+	for idx < len(args) {
+		arg := args[idx]
+		if arg == "--" {
+			idx++
+			break
 		}
-		idx++
+		if strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "cd", arg)
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for _, ch := range arg[1:] {
+				if ch != 'L' && ch != 'P' {
+					return invalidOption(ec, "cd", ch)
+				}
+			}
+			idx++
+			continue
+		}
+		break
 	}
 	rest := args[idx:]
 	if len(rest) > 1 {
@@ -136,6 +153,9 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "ls", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
@@ -148,8 +168,7 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 				case 'R':
 					opts.recursive = true
 				default:
-					writeErrf(ec, "ls: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "ls", ch)
 				}
 			}
 			continue
@@ -159,6 +178,14 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 
 	if len(targets) == 0 {
 		targets = []string{"."}
+	}
+
+	var idDB *identityDB
+	if opts.long {
+		idDB = loadIdentityDB(ctx, ec)
+	}
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
 	}
 
 	type targetEntry struct {
@@ -172,6 +199,9 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 	exitCode := 0
 
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		resolved := resolvePath(ec.Cwd, t)
 		if resolved == "" {
 			writeErrf(ec, "ls: cannot access '%s': %s\n", t, formatVFSError(vfs.ErrNotExist))
@@ -194,6 +224,9 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 			}
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "ls: cannot access '%s': %s\n", t, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -207,16 +240,25 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 
 	printedSomething := false
 	for _, f := range fileEntries {
-		printLsEntry(ec, f.display, f.info, opts)
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
+		printLsEntry(ec, idDB, f.display, f.info, opts)
 		printedSomething = true
 	}
 
 	multipleTargets := len(targets) > 1
 	for i, d := range dirEntries {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if printedSomething || i > 0 {
 			fmt.Fprintln(ec.Stdout)
 		}
-		if code := listDir(ctx, ec, d.display, d.path, d.info, opts, multipleTargets || opts.recursive); code != 0 {
+		if code := listDir(ctx, ec, idDB, d.display, d.path, d.info, opts, multipleTargets || opts.recursive); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 		printedSomething = true
@@ -225,12 +267,22 @@ func cmdLs(ctx context.Context, ec *ExecContext, args []string) int {
 	return exitCode
 }
 
-func listDir(ctx context.Context, ec *ExecContext, displayPath, resolvedPath string, dirInfo *vfs.Inode, opts lsOpts, showHeader bool) int {
+func listDir(ctx context.Context, ec *ExecContext, idDB *identityDB, displayPath, resolvedPath string, dirInfo *vfs.Inode, opts lsOpts, showHeader bool) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	if showHeader {
 		fmt.Fprintf(ec.Stdout, "%s:\n", displayPath)
 	}
+	if !hasPerm(dirInfo, ec.UID, ec.GID, 4) {
+		writeErrf(ec, "ls: cannot open directory '%s': %s\n", displayPath, formatVFSError(vfs.ErrPermission))
+		return 1
+	}
 	entries, err := ec.FS.ReadDir(ctx, resolvedPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "ls: cannot open directory '%s': %s\n", displayPath, formatVFSError(err))
 		return 1
 	}
@@ -290,8 +342,11 @@ func listDir(ctx context.Context, ec *ExecContext, displayPath, resolvedPath str
 	}
 
 	var subdirs []*vfs.Inode
-	for _, e := range visible {
-		printLsEntry(ec, e.Name, e, opts)
+	for i, e := range visible {
+		if i&255 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
+		printLsEntry(ec, idDB, e.Name, e, opts)
 		if opts.recursive && e.Type == vfs.NodeDir && e.Name != "." && e.Name != ".." {
 			subdirs = append(subdirs, e)
 		}
@@ -299,10 +354,16 @@ func listDir(ctx context.Context, ec *ExecContext, displayPath, resolvedPath str
 
 	if opts.recursive {
 		for _, sub := range subdirs {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			fmt.Fprintln(ec.Stdout)
 			subDisplay := joinDisplayPath(displayPath, sub.Name)
 			subResolved := path.Join(resolvedPath, sub.Name)
-			if code := listDir(ctx, ec, subDisplay, subResolved, sub, opts, true); code != 0 {
+			if code := listDir(ctx, ec, idDB, subDisplay, subResolved, sub, opts, true); code != 0 {
+				if ctx.Err() != nil {
+					return ctxExitCode(ctx)
+				}
 				exitCode = code
 			}
 		}
@@ -317,7 +378,7 @@ func joinDisplayPath(base, name string) string {
 	return strings.TrimRight(base, "/") + "/" + name
 }
 
-func printLsEntry(ec *ExecContext, displayName string, inode *vfs.Inode, opts lsOpts) {
+func printLsEntry(ec *ExecContext, idDB *identityDB, displayName string, inode *vfs.Inode, opts lsOpts) {
 	if !opts.long {
 		fmt.Fprintln(ec.Stdout, displayName)
 		return
@@ -330,8 +391,8 @@ func printLsEntry(ec *ExecContext, displayName string, inode *vfs.Inode, opts ls
 	if inode.Type == vfs.NodeSymlink {
 		size = len(inode.Target)
 	}
-	user := effectiveUserName(ec, inode.UID)
-	group := effectiveGroupName(ec, inode.GID)
+	user := idDB.userName(ec, inode.UID)
+	group := idDB.groupName(ec, inode.GID)
 	mtime := inode.ModTime.UTC().Format("Jan _2 15:04")
 	nameOut := displayName
 	if inode.Type == vfs.NodeSymlink {
@@ -354,14 +415,16 @@ func cmdStat(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "stat", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
 				case 'L':
 					dereference = true
 				default:
-					writeErrf(ec, "stat: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "stat", ch)
 				}
 			}
 			continue
@@ -374,8 +437,16 @@ func cmdStat(ctx context.Context, ec *ExecContext, args []string) int {
 		return 2
 	}
 
+	idDB := loadIdentityDB(ctx, ec)
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+
 	exitCode := 0
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		resolved := resolvePath(ec.Cwd, t)
 		if resolved == "" {
 			writeErrf(ec, "stat: cannot stat '%s': %s\n", t, formatVFSError(vfs.ErrNotExist))
@@ -390,6 +461,9 @@ func cmdStat(ctx context.Context, ec *ExecContext, args []string) int {
 			info, err = ec.FS.Lstat(ctx, resolved)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "stat: cannot stat '%s': %s\n", t, formatVFSError(err))
 			exitCode = 1
 			continue
@@ -431,8 +505,8 @@ func cmdStat(ctx context.Context, ec *ExecContext, args []string) int {
 		fmt.Fprintf(ec.Stdout, " Inode: %-10d\tLinks: %d\n", info.ID, nlink)
 		fmt.Fprintf(ec.Stdout, "Access: (%04o/%s)  Uid: (%5d/%8s)   Gid: (%5d/%8s)\n",
 			octalMode, formatModeString(info),
-			info.UID, effectiveUserName(ec, info.UID),
-			info.GID, effectiveGroupName(ec, info.GID))
+			info.UID, idDB.userName(ec, info.UID),
+			info.GID, idDB.groupName(ec, info.GID))
 		fmt.Fprintf(ec.Stdout, "Modify: %s\n", info.ModTime.UTC().Format("2006-01-02 15:04:05.000000000 -0700"))
 	}
 	return exitCode
@@ -505,13 +579,22 @@ func cmdFind(ctx context.Context, ec *ExecContext, args []string) int {
 			opts.maxDepth = n
 			i += 2
 		default:
-			writeErrf(ec, "find: unknown predicate `%s'\n", flag)
+			if strings.HasPrefix(flag, "--") && len(flag) > 2 {
+				return unrecognizedOption(ec, "find", flag)
+			}
+			if len(flag) == 2 && strings.HasPrefix(flag, "-") {
+				return invalidOption(ec, "find", rune(flag[1]))
+			}
+			writeErrf(ec, "find: unknown predicate `%s'\nTry 'find --help' for more information.\n", flag)
 			return 2
 		}
 	}
 
 	exitCode := 0
 	for _, root := range paths {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		resolved := resolvePath(ec.Cwd, root)
 		if resolved == "" {
 			writeErrf(ec, "find: '%s': %s\n", root, formatVFSError(vfs.ErrNotExist))
@@ -520,11 +603,17 @@ func cmdFind(ctx context.Context, ec *ExecContext, args []string) int {
 		}
 		info, err := ec.FS.Lstat(ctx, resolved)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			writeErrf(ec, "find: '%s': %s\n", root, formatVFSError(err))
 			exitCode = 1
 			continue
 		}
 		if code := walkFind(ctx, ec, root, resolved, info, 0, opts); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
@@ -532,6 +621,9 @@ func cmdFind(ctx context.Context, ec *ExecContext, args []string) int {
 }
 
 func walkFind(ctx context.Context, ec *ExecContext, displayPath, resolvedPath string, info *vfs.Inode, depth int, opts findOpts) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	if findMatches(displayPath, info, opts) {
 		fmt.Fprintln(ec.Stdout, displayPath)
 	}
@@ -541,9 +633,16 @@ func walkFind(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 	if opts.hasMaxDepth && depth >= opts.maxDepth {
 		return 0
 	}
+	if !hasPerm(info, ec.UID, ec.GID, 4) {
+		writeErrf(ec, "find: '%s': %s\n", displayPath, formatVFSError(vfs.ErrPermission))
+		return 1
+	}
 
 	entries, err := ec.FS.ReadDir(ctx, resolvedPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "find: '%s': %s\n", displayPath, formatVFSError(err))
 		return 1
 	}
@@ -553,12 +652,18 @@ func walkFind(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 
 	exitCode := 0
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if e.Name == "." || e.Name == ".." {
 			continue
 		}
 		childDisplay := joinDisplayPath(displayPath, e.Name)
 		childResolved := path.Join(resolvedPath, e.Name)
 		if code := walkFind(ctx, ec, childDisplay, childResolved, e, depth+1, opts); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
@@ -605,6 +710,9 @@ func cmdChmod(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "chmod", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if isChmodSymbolicStart(arg) {
 				parseFlags = false
@@ -615,8 +723,7 @@ func cmdChmod(ctx context.Context, ec *ExecContext, args []string) int {
 				if ch == 'R' {
 					recursive = true
 				} else {
-					writeErrf(ec, "chmod: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "chmod", ch)
 				}
 			}
 			continue
@@ -641,6 +748,9 @@ func cmdChmod(ctx context.Context, ec *ExecContext, args []string) int {
 
 	exitCode := 0
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		resolved := resolvePath(ec.Cwd, t)
 		if resolved == "" {
 			writeErrf(ec, "chmod: cannot access '%s': %s\n", t, formatVFSError(vfs.ErrNotExist))
@@ -648,6 +758,9 @@ func cmdChmod(ctx context.Context, ec *ExecContext, args []string) int {
 			continue
 		}
 		if code := applyChmod(ctx, ec, t, resolved, modeSpec, recursive); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
@@ -655,9 +768,19 @@ func cmdChmod(ctx context.Context, ec *ExecContext, args []string) int {
 }
 
 func applyChmod(ctx context.Context, ec *ExecContext, display, resolved, modeSpec string, recursive bool) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	info, err := ec.FS.Stat(ctx, resolved)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chmod: cannot access '%s': %s\n", display, formatVFSError(err))
+		return 1
+	}
+	if ec.UID != 0 && ec.UID != info.UID {
+		writeErrf(ec, "chmod: changing permissions of '%s': %s\n", display, formatVFSError(vfs.ErrPermission))
 		return 1
 	}
 	newMode, err := computeChmodMode(info.Mode, modeSpec)
@@ -666,23 +789,39 @@ func applyChmod(ctx context.Context, ec *ExecContext, display, resolved, modeSpe
 		return 2
 	}
 	if err := ec.FS.Chmod(ctx, resolved, newMode); err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chmod: changing permissions of '%s': %s\n", display, formatVFSError(err))
 		return 1
 	}
 	if !recursive || info.Type != vfs.NodeDir {
 		return 0
 	}
+	if !hasPerm(info, ec.UID, ec.GID, 4) {
+		writeErrf(ec, "chmod: cannot read directory '%s': %s\n", display, formatVFSError(vfs.ErrPermission))
+		return 1
+	}
 	entries, err := ec.FS.ReadDir(ctx, resolved)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chmod: cannot read directory '%s': %s\n", display, formatVFSError(err))
 		return 1
 	}
 	exitCode := 0
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if e.Name == "." || e.Name == ".." || e.Type == vfs.NodeSymlink {
 			continue
 		}
 		if code := applyChmod(ctx, ec, joinDisplayPath(display, e.Name), path.Join(resolved, e.Name), modeSpec, true); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
@@ -834,13 +973,15 @@ func cmdChown(ctx context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "chown", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				if ch == 'R' {
 					recursive = true
 				} else {
-					writeErrf(ec, "chown: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "chown", ch)
 				}
 			}
 			continue
@@ -857,7 +998,11 @@ func cmdChown(ctx context.Context, ec *ExecContext, args []string) int {
 	ownerSpec := rest[0]
 	targets := rest[1:]
 
-	hasUID, uidVal, hasGID, gidVal, ok := parseOwnerSpec(ec, ownerSpec)
+	idDB := loadIdentityDB(ctx, ec)
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+	hasUID, uidVal, hasGID, gidVal, ok := parseOwnerSpec(ec, idDB, ownerSpec)
 	if !ok {
 		writeErrf(ec, "chown: invalid spec: '%s'\n", ownerSpec)
 		return 2
@@ -865,6 +1010,9 @@ func cmdChown(ctx context.Context, ec *ExecContext, args []string) int {
 
 	exitCode := 0
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		resolved := resolvePath(ec.Cwd, t)
 		if resolved == "" {
 			writeErrf(ec, "chown: cannot access '%s': %s\n", t, formatVFSError(vfs.ErrNotExist))
@@ -872,6 +1020,9 @@ func cmdChown(ctx context.Context, ec *ExecContext, args []string) int {
 			continue
 		}
 		if code := applyChown(ctx, ec, t, resolved, hasUID, uidVal, hasGID, gidVal, recursive); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
@@ -879,9 +1030,19 @@ func cmdChown(ctx context.Context, ec *ExecContext, args []string) int {
 }
 
 func applyChown(ctx context.Context, ec *ExecContext, display, resolved string, hasUID bool, uidVal uint32, hasGID bool, gidVal uint32, recursive bool) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	info, err := ec.FS.Stat(ctx, resolved)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chown: cannot access '%s': %s\n", display, formatVFSError(err))
+		return 1
+	}
+	if ec.UID != 0 {
+		writeErrf(ec, "chown: changing ownership of '%s': %s\n", display, formatVFSError(vfs.ErrPermission))
 		return 1
 	}
 	newUID := info.UID
@@ -893,6 +1054,9 @@ func applyChown(ctx context.Context, ec *ExecContext, display, resolved string, 
 		newGID = gidVal
 	}
 	if err := ec.FS.Chown(ctx, resolved, newUID, newGID); err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chown: changing ownership of '%s': %s\n", display, formatVFSError(err))
 		return 1
 	}
@@ -901,29 +1065,38 @@ func applyChown(ctx context.Context, ec *ExecContext, display, resolved string, 
 	}
 	entries, err := ec.FS.ReadDir(ctx, resolved)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "chown: cannot read directory '%s': %s\n", display, formatVFSError(err))
 		return 1
 	}
 	exitCode := 0
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		if e.Name == "." || e.Name == ".." || e.Type == vfs.NodeSymlink {
 			continue
 		}
 		if code := applyChown(ctx, ec, joinDisplayPath(display, e.Name), path.Join(resolved, e.Name), hasUID, uidVal, hasGID, gidVal, true); code != 0 {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			exitCode = code
 		}
 	}
 	return exitCode
 }
 
-func parseOwnerSpec(ec *ExecContext, spec string) (hasUID bool, uid uint32, hasGID bool, gid uint32, ok bool) {
+func parseOwnerSpec(ec *ExecContext, idDB *identityDB, spec string) (hasUID bool, uid uint32, hasGID bool, gid uint32, ok bool) {
 	if spec == "" {
 		return false, 0, false, 0, false
 	}
 	parts := strings.SplitN(spec, ":", 2)
 	uStr := parts[0]
 	if uStr != "" {
-		u, err := parseIDToken(ec, uStr, true)
+		u, err := parseIDToken(ec, idDB, uStr, true)
 		if err != nil {
 			return false, 0, false, 0, false
 		}
@@ -931,7 +1104,7 @@ func parseOwnerSpec(ec *ExecContext, spec string) (hasUID bool, uid uint32, hasG
 		uid = u
 	}
 	if len(parts) == 2 && parts[1] != "" {
-		g, err := parseIDToken(ec, parts[1], false)
+		g, err := parseIDToken(ec, idDB, parts[1], false)
 		if err != nil {
 			return false, 0, false, 0, false
 		}
@@ -944,7 +1117,18 @@ func parseOwnerSpec(ec *ExecContext, spec string) (hasUID bool, uid uint32, hasG
 	return hasUID, uid, hasGID, gid, true
 }
 
-func parseIDToken(ec *ExecContext, tok string, isUser bool) (uint32, error) {
+func parseIDToken(ec *ExecContext, idDB *identityDB, tok string, isUser bool) (uint32, error) {
+	if idDB != nil {
+		if isUser {
+			if u, ok := idDB.uidByName[tok]; ok {
+				return u, nil
+			}
+		} else {
+			if g, ok := idDB.gidByName[tok]; ok {
+				return g, nil
+			}
+		}
+	}
 	if tok == "root" {
 		return 0, nil
 	}

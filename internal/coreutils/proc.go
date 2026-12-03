@@ -13,17 +13,28 @@ import (
 )
 
 func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	bsdAux := false
 	fullEF := false
 	hasE := false
 	hasF := false
+	parseFlags := true
 
 	for _, arg := range args {
-		if arg == "aux" || arg == "-aux" {
+		if parseFlags && arg == "--" {
+			parseFlags = false
+			continue
+		}
+		if parseFlags && (arg == "aux" || arg == "-aux") {
 			bsdAux = true
 			continue
 		}
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "ps", arg)
+		}
+		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
 				case 'e':
@@ -33,8 +44,7 @@ func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
 				case 'a', 'u', 'x':
 					bsdAux = true
 				default:
-					writeErrf(ec, "ps: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "ps", ch)
 				}
 			}
 			continue
@@ -54,8 +64,15 @@ func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 	procs, err := ec.Procs.List(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		writeErrf(ec, "ps: %s\n", formatVFSError(err))
 		return 1
+	}
+	idDB := loadIdentityDB(ctx, ec)
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
 	}
 	sort.Slice(procs, func(i, j int) bool {
 		return procs[i].PID < procs[j].PID
@@ -63,10 +80,13 @@ func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
 
 	if bsdAux {
 		fmt.Fprintln(ec.Stdout, "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND")
-		for _, p := range procs {
+		for idx, p := range procs {
+			if idx&255 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			user := p.User
 			if user == "" {
-				user = effectiveUserName(ec, p.UID)
+				user = idDB.userName(ec, p.UID)
 			}
 			tty := p.TTY
 			if tty == "" {
@@ -88,10 +108,13 @@ func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
 
 	if fullEF {
 		fmt.Fprintln(ec.Stdout, "UID          PID    PPID  C STIME TTY          TIME CMD")
-		for _, p := range procs {
+		for idx, p := range procs {
+			if idx&255 == 0 && ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			user := p.User
 			if user == "" {
-				user = effectiveUserName(ec, p.UID)
+				user = idDB.userName(ec, p.UID)
 			}
 			tty := p.TTY
 			if tty == "" {
@@ -108,7 +131,10 @@ func cmdPs(ctx context.Context, ec *ExecContext, args []string) int {
 	}
 
 	fmt.Fprintln(ec.Stdout, "  PID TTY          TIME CMD")
-	for _, p := range procs {
+	for idx, p := range procs {
+		if idx&255 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		tty := p.TTY
 		if tty == "" {
 			tty = "?"
@@ -123,7 +149,10 @@ var signalTable = map[string]int{
 	"INT":  2,
 	"QUIT": 3,
 	"ILL":  4,
+	"TRAP": 5,
 	"ABRT": 6,
+	"BUS":  7,
+	"FPE":  8,
 	"KILL": 9,
 	"USR1": 10,
 	"SEGV": 11,
@@ -131,8 +160,10 @@ var signalTable = map[string]int{
 	"PIPE": 13,
 	"ALRM": 14,
 	"TERM": 15,
+	"CHLD": 17,
 	"CONT": 18,
 	"STOP": 19,
+	"TSTP": 20,
 }
 
 func parseSignalSpec(spec string) (int, bool) {
@@ -151,6 +182,9 @@ func parseSignalSpec(spec string) (int, bool) {
 }
 
 func cmdKill(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	sig := 15 // SIGTERM default
 	var pidArgs []string
 	parseFlags := true
@@ -164,6 +198,9 @@ func cmdKill(ctx context.Context, ec *ExecContext, args []string) int {
 		if parseFlags && arg == "-l" {
 			fmt.Fprintln(ec.Stdout, "1) SIGHUP  2) SIGINT  3) SIGQUIT  9) SIGKILL  15) SIGTERM  18) SIGCONT  19) SIGSTOP")
 			return 0
+		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "kill", arg)
 		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if arg == "-s" {
@@ -213,6 +250,9 @@ func cmdKill(ctx context.Context, ec *ExecContext, args []string) int {
 
 	exitCode := 0
 	for _, pArg := range pidArgs {
+		if ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		pid, err := strconv.Atoi(pArg)
 		if err != nil {
 			writeErrf(ec, "kill: (%s) - No such process\n", pArg)
@@ -220,6 +260,9 @@ func cmdKill(ctx context.Context, ec *ExecContext, args []string) int {
 			continue
 		}
 		if err := ec.Procs.Kill(ctx, pid, sig); err != nil {
+			if ctx.Err() != nil {
+				return ctxExitCode(ctx)
+			}
 			switch {
 			case errors.Is(err, vfs.ErrNotExist):
 				writeErrf(ec, "kill: (%d) - No such process\n", pid)
@@ -234,11 +277,21 @@ func cmdKill(ctx context.Context, ec *ExecContext, args []string) int {
 	return exitCode
 }
 
-func cmdEnv(_ context.Context, ec *ExecContext, args []string) int {
+func cmdEnv(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+	parseFlags := true
 	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			writeErrf(ec, "env: invalid option -- '%c'\n", arg[1])
-			return 2
+		if parseFlags && arg == "--" {
+			parseFlags = false
+			continue
+		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "env", arg)
+		}
+		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			return invalidOption(ec, "env", rune(arg[1]))
 		}
 		writeErrf(ec, "env: '%s': No such file or directory\n", arg)
 		return 1
@@ -251,15 +304,22 @@ func cmdEnv(_ context.Context, ec *ExecContext, args []string) int {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
+	for idx, k := range keys {
+		if idx&255 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		fmt.Fprintf(ec.Stdout, "%s=%s\n", k, ec.Env[k])
 	}
 	return 0
 }
 
-func cmdID(_ context.Context, ec *ExecContext, args []string) int {
+func cmdID(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	onlyUID := false
 	onlyGID := false
+	onlyGroups := false
 	onlyName := false
 	var targets []string
 	parseFlags := true
@@ -269,6 +329,9 @@ func cmdID(_ context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "id", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
@@ -276,11 +339,12 @@ func cmdID(_ context.Context, ec *ExecContext, args []string) int {
 					onlyUID = true
 				case 'g':
 					onlyGID = true
+				case 'G':
+					onlyGroups = true
 				case 'n':
 					onlyName = true
 				default:
-					writeErrf(ec, "id: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "id", ch)
 				}
 			}
 			continue
@@ -288,31 +352,57 @@ func cmdID(_ context.Context, ec *ExecContext, args []string) int {
 		targets = append(targets, arg)
 	}
 
-	if onlyUID && onlyGID {
+	modeCount := 0
+	if onlyUID {
+		modeCount++
+	}
+	if onlyGID {
+		modeCount++
+	}
+	if onlyGroups {
+		modeCount++
+	}
+	if modeCount > 1 {
 		writeErrf(ec, "id: cannot print \"only\" of more than one choice\n")
 		return 2
 	}
-	if onlyName && !onlyUID && !onlyGID {
+	if onlyName && modeCount == 0 {
 		writeErrf(ec, "id: cannot print only names or real IDs in default format\n")
 		return 2
 	}
-
-	uname := effectiveUserName(ec, ec.UID)
-	gname := effectiveGroupName(ec, ec.GID)
 	if len(targets) > 1 {
 		writeErrf(ec, "id: extra operand '%s'\n", targets[1])
 		return 2
 	}
-	if len(targets) == 1 && targets[0] != uname {
-		writeErrf(ec, "id: '%s': no such user\n", targets[0])
-		return 1
+
+	idDB := loadIdentityDB(ctx, ec)
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+
+	uid := ec.UID
+	gid := ec.GID
+	uname := idDB.userName(ec, uid)
+	gname := idDB.groupName(ec, gid)
+
+	if len(targets) == 1 {
+		target := targets[0]
+		if targetUID, ok := idDB.uidByName[target]; ok {
+			uid = targetUID
+			uname = target
+			gid = idDB.primaryGIDByName[target]
+			gname = idDB.groupName(ec, gid)
+		} else if target != uname {
+			writeErrf(ec, "id: '%s': no such user\n", target)
+			return 1
+		}
 	}
 
 	if onlyUID {
 		if onlyName {
 			fmt.Fprintln(ec.Stdout, uname)
 		} else {
-			fmt.Fprintln(ec.Stdout, ec.UID)
+			fmt.Fprintln(ec.Stdout, uid)
 		}
 		return 0
 	}
@@ -320,33 +410,65 @@ func cmdID(_ context.Context, ec *ExecContext, args []string) int {
 		if onlyName {
 			fmt.Fprintln(ec.Stdout, gname)
 		} else {
-			fmt.Fprintln(ec.Stdout, ec.GID)
+			fmt.Fprintln(ec.Stdout, gid)
 		}
 		return 0
 	}
 
-	fmt.Fprintf(ec.Stdout, "uid=%d(%s) gid=%d(%s) groups=%d(%s)\n",
-		ec.UID, uname, ec.GID, gname, ec.GID, gname)
+	groups := idDB.groupsForUser(ec, uname, gid)
+	if onlyGroups {
+		parts := make([]string, len(groups))
+		for i, g := range groups {
+			if onlyName {
+				parts[i] = g.name
+			} else {
+				parts[i] = strconv.FormatUint(uint64(g.gid), 10)
+			}
+		}
+		fmt.Fprintln(ec.Stdout, strings.Join(parts, " "))
+		return 0
+	}
+
+	groupParts := make([]string, len(groups))
+	for i, g := range groups {
+		groupParts[i] = fmt.Sprintf("%d(%s)", g.gid, g.name)
+	}
+	fmt.Fprintf(ec.Stdout, "uid=%d(%s) gid=%d(%s) groups=%s\n",
+		uid, uname, gid, gname, strings.Join(groupParts, ","))
 	return 0
 }
 
-func cmdWhoami(_ context.Context, ec *ExecContext, args []string) int {
+func cmdWhoami(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+	parseFlags := true
 	for _, arg := range args {
-		if arg == "--" {
+		if parseFlags && arg == "--" {
+			parseFlags = false
 			continue
 		}
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			writeErrf(ec, "whoami: invalid option -- '%c'\n", arg[1])
-			return 2
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "whoami", arg)
+		}
+		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			return invalidOption(ec, "whoami", rune(arg[1]))
 		}
 		writeErrf(ec, "whoami: extra operand '%s'\n", arg)
 		return 2
 	}
-	fmt.Fprintln(ec.Stdout, effectiveUserName(ec, ec.UID))
+	idDB := loadIdentityDB(ctx, ec)
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
+	fmt.Fprintln(ec.Stdout, idDB.userName(ec, ec.UID))
 	return 0
 }
 
-func cmdDate(_ context.Context, ec *ExecContext, args []string) int {
+func cmdDate(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	utc := false
 	formatStr := ""
 	parseFlags := true
@@ -356,14 +478,16 @@ func cmdDate(_ context.Context, ec *ExecContext, args []string) int {
 			parseFlags = false
 			continue
 		}
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "date", arg)
+		}
 		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for _, ch := range arg[1:] {
 				switch ch {
 				case 'u':
 					utc = true
 				default:
-					writeErrf(ec, "date: invalid option -- '%c'\n", ch)
-					return 2
+					return invalidOption(ec, "date", ch)
 				}
 			}
 			continue
@@ -450,15 +574,22 @@ func formatStrftime(t time.Time, spec string) string {
 	return b.String()
 }
 
-func cmdHistory(_ context.Context, ec *ExecContext, args []string) int {
+func cmdHistory(ctx context.Context, ec *ExecContext, args []string) int {
+	if ctx.Err() != nil {
+		return ctxExitCode(ctx)
+	}
 	limit := -1
+	parseFlags := true
 	for _, arg := range args {
-		if arg == "--" {
+		if parseFlags && arg == "--" {
+			parseFlags = false
 			continue
 		}
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			writeErrf(ec, "history: invalid option -- '%c'\n", arg[1])
-			return 2
+		if parseFlags && strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			return unrecognizedOption(ec, "history", arg)
+		}
+		if parseFlags && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			return invalidOption(ec, "history", rune(arg[1]))
 		}
 		if limit >= 0 {
 			writeErrf(ec, "history: too many arguments\n")
@@ -477,6 +608,9 @@ func cmdHistory(_ context.Context, ec *ExecContext, args []string) int {
 		start = len(ec.History) - limit
 	}
 	for i := start; i < len(ec.History); i++ {
+		if (i-start)&1023 == 0 && ctx.Err() != nil {
+			return ctxExitCode(ctx)
+		}
 		fmt.Fprintf(ec.Stdout, "%5d  %s\n", i+1, ec.History[i])
 	}
 	return 0

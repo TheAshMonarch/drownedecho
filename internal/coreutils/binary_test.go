@@ -71,6 +71,12 @@ func TestXxd(t *testing.T) {
 			wantCode: 0,
 		},
 		{
+			name:     "exact 16-byte abyssal header",
+			stdin:    "ABYS\x00\x01\xff\xfe\x00OVERRID",
+			wantOut:  "00000000: 4142 5953 0001 fffe 004f 5645 5252 4944  ABYS.....OVERRID\n",
+			wantCode: 0,
+		},
+		{
 			name:     "-l 5",
 			args:     []string{"-l", "5", "/bin/hello.txt"},
 			wantOut:  "00000000: 4865 6c6c 6f                             Hello\n",
