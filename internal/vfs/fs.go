@@ -1,7 +1,6 @@
 package vfs
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +17,8 @@ import (
 
 // MaxSessionDiffBytes caps total Copy-on-Write diff bytes accumulated per session (1 MiB).
 const MaxSessionDiffBytes = 1 << 20
+
+const inodeMetaBytes = 64
 
 // ProcessEntry represents a live virtual process inside a SessionFS.
 type ProcessEntry struct {
@@ -53,18 +54,25 @@ func WithClock(now func() time.Time) SessionOption {
 	}
 }
 
+type pendingHandle struct {
+	path  string
+	size  int
+	dirty bool
+}
+
 // SessionFS is a concurrency-safe Copy-on-Write filesystem session backed by an immutable BaseWorld.
 type SessionFS struct {
-	mu        sync.RWMutex
-	base      *BaseWorld
-	overlay   map[string]*Inode
-	deleted   map[string]bool
-	processes map[int]*ProcessEntry
-	nextID    uint64
-	diffBytes int
-	actorUID  uint32
-	actorGID  uint32
-	now       func() time.Time
+	mu          sync.RWMutex
+	base        *BaseWorld
+	overlay     map[string]*Inode
+	deleted     map[string]bool
+	openPending map[*vfsFile]pendingHandle
+	processes   map[int]*ProcessEntry
+	nextID      uint64
+	diffBytes   int
+	actorUID    uint32
+	actorGID    uint32
+	now         func() time.Time
 }
 
 // NewSession creates an isolated CoW filesystem session over an immutable BaseWorld.
@@ -94,14 +102,15 @@ func NewSession(base *BaseWorld, opts ...SessionOption) *SessionFS {
 		}
 	}
 	s := &SessionFS{
-		base:      base,
-		overlay:   make(map[string]*Inode),
-		deleted:   make(map[string]bool),
-		processes: procs,
-		nextID:    maxID + 1,
-		actorUID:  base.meta.DefaultUID,
-		actorGID:  base.meta.DefaultGID,
-		now:       func() time.Time { return base.meta.BootTime.Add(62 * time.Minute) },
+		base:        base,
+		overlay:     make(map[string]*Inode),
+		deleted:     make(map[string]bool),
+		openPending: make(map[*vfsFile]pendingHandle),
+		processes:   procs,
+		nextID:      maxID + 1,
+		actorUID:    base.meta.DefaultUID,
+		actorGID:    base.meta.DefaultGID,
+		now:         func() time.Time { return base.meta.BootTime.Add(62 * time.Minute) },
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -213,12 +222,20 @@ func (s *SessionFS) Open(ctx context.Context, p string, flags int, perm fs.FileM
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if flags&os.O_CREATE != 0 && flags&os.O_EXCL != 0 {
+		if _, ln, lerr := s.resolveLocked(p, false); lerr == nil && ln != nil {
+			return nil, ErrExist
+		} else if lerr != nil && lerr != ErrNotExist {
+			return nil, lerr
+		}
+	}
+
 	resolved, n, err := s.resolveLocked(p, true)
 	if err != nil {
 		if err != ErrNotExist || flags&os.O_CREATE == 0 {
 			return nil, err
 		}
-		parentResolved, parentNode, perr := s.resolveParentLocked(p)
+		targetPath, parentNode, perr := s.resolveCreateTargetLocked(p)
 		if perr != nil {
 			return nil, perr
 		}
@@ -228,21 +245,16 @@ func (s *SessionFS) Open(ctx context.Context, p string, flags int, perm fs.FileM
 		if !s.hasPermLocked(parentNode, 03) {
 			return nil, ErrPermission
 		}
-		targetName := baseName(cleanVirtualPath(p))
+		targetName := baseName(targetPath)
 		if targetName == "/" || targetName == "" {
 			return nil, ErrInvalid
 		}
-		if parentResolved == "/" {
-			resolved = "/" + targetName
-		} else {
-			resolved = parentResolved + "/" + targetName
-		}
+		resolved = targetPath
 		if perm == 0 {
 			perm = 0644
 		}
-		// Account fixed inode metadata cost for new overlay file.
-		if err := s.chargeDiffLocked(64); err != nil {
-			return nil, err
+		if s.projectedBytesLocked(resolved, 0, true, nil) > MaxSessionDiffBytes {
+			return nil, ErrQuotaExceeded
 		}
 		n = &Inode{
 			ID:      s.allocIDLocked(),
@@ -254,7 +266,7 @@ func (s *SessionFS) Open(ctx context.Context, p string, flags int, perm fs.FileM
 			ModTime: s.now(),
 		}
 		delete(s.deleted, resolved)
-		s.overlay[resolved] = n
+		s.setOverlayLocked(resolved, n)
 	} else {
 		if flags&os.O_CREATE != 0 && flags&os.O_EXCL != 0 {
 			return nil, ErrExist
@@ -280,61 +292,73 @@ func (s *SessionFS) Open(ctx context.Context, p string, flags int, perm fs.FileM
 
 	if !wantWrite {
 		return &vfsFile{
-			buf:      bytes.NewBuffer(content),
+			data:     content,
 			readable: true,
 		}, nil
 	}
 
 	if flags&os.O_TRUNC != 0 {
+		if _, inOv := s.overlay[resolved]; !inOv {
+			if s.projectedBytesLocked(resolved, 0, true, nil) > MaxSessionDiffBytes {
+				return nil, ErrQuotaExceeded
+			}
+		}
 		cowNode := cloneInode(n)
-		delta := -len(cowNode.Content)
 		cowNode.Content = nil
 		cowNode.ModTime = s.now()
-		if err := s.chargeDiffLocked(delta); err != nil {
-			return nil, err
-		}
-		s.overlay[resolved] = cowNode
+		delete(s.deleted, resolved)
+		s.setOverlayLocked(resolved, cowNode)
 		content = nil
 	}
 
 	initial := append([]byte(nil), content...)
-	return &vfsFile{
-		buf:      bytes.NewBuffer(initial),
+	var f *vfsFile
+	f = &vfsFile{
+		data:     initial,
 		readable: wantRead,
 		writable: true,
 		appendAt: flags&os.O_APPEND != 0,
 		onWrite: func(pendingLen int) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			cur := s.rawNodeLocked(resolved)
-			curLen := 0
-			if cur != nil {
-				curLen = len(cur.Content)
-			}
-			if s.diffBytes+(pendingLen-curLen) > MaxSessionDiffBytes {
+			if s.projectedBytesLocked(resolved, pendingLen, true, f) > MaxSessionDiffBytes {
 				return ErrQuotaExceeded
+			}
+			s.openPending[f] = pendingHandle{
+				path:  resolved,
+				size:  pendingLen,
+				dirty: true,
 			}
 			return nil
 		},
-		onClose: func(finalData []byte) error {
+		onClose: func(finalData []byte, dirty bool) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			delete(s.openPending, f)
+			if !dirty {
+				return nil
+			}
 			cur := s.rawNodeLocked(resolved)
 			if cur == nil {
 				return ErrNotExist
 			}
-			delta := len(finalData) - len(cur.Content)
-			if err := s.chargeDiffLocked(delta); err != nil {
-				return err
+			if s.projectedBytesLocked(resolved, len(finalData), true, nil) > MaxSessionDiffBytes {
+				return ErrQuotaExceeded
 			}
 			cow := cloneInode(cur)
 			cow.Content = append([]byte(nil), finalData...)
 			cow.ModTime = s.now()
 			delete(s.deleted, resolved)
-			s.overlay[resolved] = cow
+			s.setOverlayLocked(resolved, cow)
 			return nil
 		},
-	}, nil
+	}
+	s.openPending[f] = pendingHandle{
+		path:  resolved,
+		size:  len(initial),
+		dirty: false,
+	}
+	return f, nil
 }
 
 // Mkdir creates a new directory in the session CoW overlay.
@@ -370,11 +394,11 @@ func (s *SessionFS) Mkdir(ctx context.Context, p string, perm fs.FileMode) error
 	if perm == 0 {
 		perm = 0755
 	}
-	if err := s.chargeDiffLocked(64); err != nil {
-		return err
+	if s.projectedBytesLocked(targetPath, 0, true, nil) > MaxSessionDiffBytes {
+		return ErrQuotaExceeded
 	}
 	delete(s.deleted, targetPath)
-	s.overlay[targetPath] = &Inode{
+	s.setOverlayLocked(targetPath, &Inode{
 		ID:       s.allocIDLocked(),
 		Name:     name,
 		Type:     NodeDir,
@@ -383,7 +407,7 @@ func (s *SessionFS) Mkdir(ctx context.Context, p string, perm fs.FileMode) error
 		GID:      s.actorGID,
 		ModTime:  s.now(),
 		Children: make(map[string]*Inode),
-	}
+	})
 	return nil
 }
 
@@ -401,10 +425,15 @@ func (s *SessionFS) Chmod(ctx context.Context, p string, mode fs.FileMode) error
 	if s.actorUID != 0 && s.actorUID != n.UID {
 		return ErrPermission
 	}
+	if _, inOv := s.overlay[resolved]; !inOv {
+		if s.projectedBytesLocked(resolved, len(n.Content), true, nil) > MaxSessionDiffBytes {
+			return ErrQuotaExceeded
+		}
+	}
 	cow := cloneInode(n)
 	cow.Mode = mode
 	cow.ModTime = s.now()
-	s.overlay[resolved] = cow
+	s.setOverlayLocked(resolved, cow)
 	return nil
 }
 
@@ -422,11 +451,16 @@ func (s *SessionFS) Chown(ctx context.Context, p string, uid, gid uint32) error 
 	if s.actorUID != 0 && (s.actorUID != n.UID || uid != n.UID) {
 		return ErrPermission
 	}
+	if _, inOv := s.overlay[resolved]; !inOv {
+		if s.projectedBytesLocked(resolved, len(n.Content), true, nil) > MaxSessionDiffBytes {
+			return ErrQuotaExceeded
+		}
+	}
 	cow := cloneInode(n)
 	cow.UID = uid
 	cow.GID = gid
 	cow.ModTime = s.now()
-	s.overlay[resolved] = cow
+	s.setOverlayLocked(resolved, cow)
 	return nil
 }
 
@@ -452,13 +486,7 @@ func (s *SessionFS) Remove(ctx context.Context, p string) error {
 	if n.Type == NodeDir && s.hasChildrenLocked(resolved) {
 		return fmt.Errorf("%w: directory not empty", ErrInvalid)
 	}
-	if ov, ok := s.overlay[resolved]; ok {
-		s.diffBytes -= len(ov.Content)
-		if s.diffBytes < 0 {
-			s.diffBytes = 0
-		}
-		delete(s.overlay, resolved)
-	}
+	s.deleteOverlayLocked(resolved)
 	s.deleted[resolved] = true
 	return nil
 }
@@ -557,18 +585,24 @@ func (s *SessionFS) triggerHookLocked(hookID string) {
 			cow := cloneInode(existing)
 			cow.Content = append(cow.Content, []byte(msg)...)
 			cow.ModTime = s.now()
-			s.overlay[p] = cow
+			s.setOverlayLocked(p, cow)
 		} else {
-			s.overlay[p] = &Inode{
+			mode := fs.FileMode(0644)
+			if h.UnlockMode != "" {
+				if parsed, err := parsePosixMode(h.UnlockMode, NodeFile); err == nil {
+					mode = parsed
+				}
+			}
+			s.setOverlayLocked(p, &Inode{
 				ID:      s.allocIDLocked(),
 				Name:    baseName(p),
 				Type:    NodeFile,
-				Mode:    0644,
+				Mode:    mode,
 				UID:     0,
 				GID:     0,
 				ModTime: s.now(),
 				Content: []byte(msg),
-			}
+			})
 		}
 	}
 }
@@ -579,15 +613,47 @@ func (s *SessionFS) allocIDLocked() uint64 {
 	return id
 }
 
-func (s *SessionFS) chargeDiffLocked(delta int) error {
-	if delta > 0 && s.diffBytes+delta > MaxSessionDiffBytes {
-		return ErrQuotaExceeded
+func (s *SessionFS) setOverlayLocked(p string, n *Inode) {
+	if old, ok := s.overlay[p]; ok {
+		s.diffBytes -= inodeMetaBytes + len(old.Content)
 	}
-	s.diffBytes += delta
-	if s.diffBytes < 0 {
-		s.diffBytes = 0
+	s.overlay[p] = n
+	s.diffBytes += inodeMetaBytes + len(n.Content)
+}
+
+func (s *SessionFS) deleteOverlayLocked(p string) {
+	if old, ok := s.overlay[p]; ok {
+		s.diffBytes -= inodeMetaBytes + len(old.Content)
+		delete(s.overlay, p)
 	}
-	return nil
+}
+
+func (s *SessionFS) projectedBytesLocked(extraPath string, extraLen int, hasExtra bool, exclude *vfsFile) int {
+	total := s.diffBytes
+	maxByPath := make(map[string]int, len(s.openPending)+1)
+	for h, ph := range s.openPending {
+		if h == exclude || !ph.dirty {
+			continue
+		}
+		if cur, ok := maxByPath[ph.path]; !ok || ph.size > cur {
+			maxByPath[ph.path] = ph.size
+		}
+	}
+	if hasExtra {
+		if cur, ok := maxByPath[extraPath]; !ok || extraLen > cur {
+			maxByPath[extraPath] = extraLen
+		}
+	}
+	for p, targetLen := range maxByPath {
+		if ov, ok := s.overlay[p]; ok {
+			if targetLen > len(ov.Content) {
+				total += targetLen - len(ov.Content)
+			}
+		} else {
+			total += inodeMetaBytes + targetLen
+		}
+	}
+	return total
 }
 
 func (s *SessionFS) rawNodeLocked(cleanPath string) *Inode {
@@ -616,6 +682,71 @@ func (s *SessionFS) hasChildrenLocked(dirPath string) bool {
 		}
 	}
 	return false
+}
+
+func (s *SessionFS) resolveCreateTargetLocked(rawPath string) (string, *Inode, error) {
+	current := cleanVirtualPath(rawPath)
+	depth := 0
+
+	for {
+		if current == "/" {
+			n := s.rawNodeLocked("/")
+			if n == nil {
+				return "", nil, ErrNotExist
+			}
+			return "", nil, ErrExist
+		}
+
+		parts := strings.Split(strings.TrimPrefix(current, "/"), "/")
+		built := ""
+		parent := s.rawNodeLocked("/")
+		if parent == nil {
+			return "", nil, ErrNotExist
+		}
+		restarted := false
+
+		for i, seg := range parts {
+			isLast := i == len(parts)-1
+			built = built + "/" + seg
+			n := s.rawNodeLocked(built)
+			if n == nil {
+				if !isLast {
+					return "", nil, ErrNotExist
+				}
+				if parent.Type != NodeDir {
+					return "", nil, ErrNotDir
+				}
+				return built, parent, nil
+			}
+			if n.Type == NodeSymlink {
+				depth++
+				if depth > MaxSymlinkDepth {
+					return "", nil, ErrSymlinkLoop
+				}
+				target := n.Target
+				var next string
+				if strings.HasPrefix(target, "/") {
+					next = target
+				} else {
+					next = path.Join(parentDir(built), target)
+				}
+				if !isLast {
+					next = path.Join(next, strings.Join(parts[i+1:], "/"))
+				}
+				current = cleanVirtualPath(next)
+				restarted = true
+				break
+			}
+			if !isLast && n.Type != NodeDir {
+				return "", nil, ErrNotDir
+			}
+			parent = n
+		}
+
+		if !restarted {
+			return "", nil, ErrExist
+		}
+	}
 }
 
 func (s *SessionFS) resolveParentLocked(p string) (string, *Inode, error) {
@@ -766,55 +897,100 @@ func cloneInode(n *Inode) *Inode {
 	if n.Children != nil {
 		cp.Children = make(map[string]*Inode, len(n.Children))
 		for k, v := range n.Children {
-			cp.Children[k] = cloneInode(v)
+			if v == nil {
+				cp.Children[k] = nil
+				continue
+			}
+			childCp := *v
+			childCp.Content = append([]byte(nil), v.Content...)
+			childCp.Children = nil
+			cp.Children[k] = &childCp
 		}
 	}
 	return &cp
 }
 
 type vfsFile struct {
-	buf      *bytes.Buffer
+	mu       sync.Mutex
+	data     []byte
+	pos      int
 	readable bool
 	writable bool
 	appendAt bool
+	dirty    bool
 	closed   bool
 	onWrite  func(pendingLen int) error
-	onClose  func(finalData []byte) error
+	onClose  func(finalData []byte, dirty bool) error
 }
 
 func (f *vfsFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.closed {
 		return 0, ErrInvalid
 	}
 	if !f.readable {
 		return 0, ErrPermission
 	}
-	return f.buf.Read(p)
+	if f.pos >= len(f.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[f.pos:])
+	f.pos += n
+	return n, nil
 }
 
 func (f *vfsFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.closed {
 		return 0, ErrInvalid
 	}
 	if !f.writable {
 		return 0, ErrPermission
 	}
-	pendingLen := f.buf.Len() + len(p)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	writePos := f.pos
+	if f.appendAt {
+		writePos = len(f.data)
+	}
+	endPos := writePos + len(p)
+	newLen := len(f.data)
+	if endPos > newLen {
+		newLen = endPos
+	}
 	if f.onWrite != nil {
-		if err := f.onWrite(pendingLen); err != nil {
+		if err := f.onWrite(newLen); err != nil {
 			return 0, err
 		}
 	}
-	return f.buf.Write(p)
+	if newLen > len(f.data) {
+		grown := make([]byte, newLen)
+		copy(grown, f.data)
+		f.data = grown
+	}
+	copy(f.data[writePos:], p)
+	f.pos = endPos
+	f.dirty = true
+	return len(p), nil
 }
 
 func (f *vfsFile) Close() error {
+	f.mu.Lock()
 	if f.closed {
+		f.mu.Unlock()
 		return nil
 	}
 	f.closed = true
-	if f.writable && f.onClose != nil {
-		return f.onClose(f.buf.Bytes())
+	dataCopy := append([]byte(nil), f.data...)
+	dirty := f.dirty
+	writable := f.writable
+	onClose := f.onClose
+	f.mu.Unlock()
+	if writable && onClose != nil {
+		return onClose(dataCopy, dirty)
 	}
 	return nil
 }
