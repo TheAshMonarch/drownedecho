@@ -26,10 +26,26 @@ type ProcessManager interface {
 	Kill(ctx context.Context, pid int, signal int) error
 }
 
+// Socket represents a virtual network socket visible to ss/netstat and /proc/net hooks.
+type Socket struct {
+	Proto      string
+	LocalAddr  string
+	RemoteAddr string
+	State      string
+	PID        int
+	Program    string
+}
+
+// SocketLister abstracts virtual network socket listing.
+type SocketLister interface {
+	ListSockets(ctx context.Context) ([]Socket, error)
+}
+
 // ExecContext supplies sandboxed I/O, VFS, and session state to a builtin command.
 type ExecContext struct {
 	FS       vfs.FileSystem
 	Procs    ProcessManager
+	Sockets  SocketLister
 	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
