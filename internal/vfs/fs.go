@@ -1,0 +1,820 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MaxSessionDiffBytes caps total Copy-on-Write diff bytes accumulated per session (1 MiB).
+const MaxSessionDiffBytes = 1 << 20
+
+// ProcessEntry represents a live virtual process inside a SessionFS.
+type ProcessEntry struct {
+	PID        int
+	PPID       int
+	UID        uint32
+	User       string
+	TTY        string
+	State      string
+	StartTime  time.Time
+	Command    string
+	Protected  bool
+	HookOnKill string
+}
+
+// SessionOption customizes a new CoW SessionFS.
+type SessionOption func(*SessionFS)
+
+// WithActor sets the acting UID and GID for permission checks on the session.
+func WithActor(uid, gid uint32) SessionOption {
+	return func(s *SessionFS) {
+		s.actorUID = uid
+		s.actorGID = gid
+	}
+}
+
+// WithClock overrides the clock used for timestamps and dynamic /proc/uptime.
+func WithClock(now func() time.Time) SessionOption {
+	return func(s *SessionFS) {
+		if now != nil {
+			s.now = now
+		}
+	}
+}
+
+// SessionFS is a concurrency-safe Copy-on-Write filesystem session backed by an immutable BaseWorld.
+type SessionFS struct {
+	mu        sync.RWMutex
+	base      *BaseWorld
+	overlay   map[string]*Inode
+	deleted   map[string]bool
+	processes map[int]*ProcessEntry
+	nextID    uint64
+	diffBytes int
+	actorUID  uint32
+	actorGID  uint32
+	now       func() time.Time
+}
+
+// NewSession creates an isolated CoW filesystem session over an immutable BaseWorld.
+func NewSession(base *BaseWorld, opts ...SessionOption) *SessionFS {
+	if base == nil {
+		base, _ = BuildBaseWorld(&WorldManifest{})
+	}
+	var maxID uint64
+	for _, n := range base.nodes {
+		if n.ID > maxID {
+			maxID = n.ID
+		}
+	}
+	procs := make(map[int]*ProcessEntry, len(base.processes))
+	for pid, p := range base.processes {
+		procs[pid] = &ProcessEntry{
+			PID:        p.PID,
+			PPID:       p.PPID,
+			UID:        p.UID,
+			User:       p.User,
+			TTY:        p.TTY,
+			State:      p.State,
+			StartTime:  p.StartTime,
+			Command:    p.Command,
+			Protected:  p.Protected,
+			HookOnKill: p.HookOnKill,
+		}
+	}
+	s := &SessionFS{
+		base:      base,
+		overlay:   make(map[string]*Inode),
+		deleted:   make(map[string]bool),
+		processes: procs,
+		nextID:    maxID + 1,
+		actorUID:  base.meta.DefaultUID,
+		actorGID:  base.meta.DefaultGID,
+		now:       func() time.Time { return base.meta.BootTime.Add(62 * time.Minute) },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// Stat returns metadata for path, following symlinks within MaxSymlinkDepth.
+func (s *SessionFS) Stat(ctx context.Context, p string) (*Inode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resolved, n, err := s.resolveLocked(p, true)
+	if err != nil {
+		return nil, err
+	}
+	return s.materializeCopyLocked(resolved, n)
+}
+
+// Lstat returns metadata for path without following a trailing symlink.
+func (s *SessionFS) Lstat(ctx context.Context, p string) (*Inode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resolved, n, err := s.resolveLocked(p, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.materializeCopyLocked(resolved, n)
+}
+
+// ReadDir returns sorted defensive copies of directory entries at path.
+func (s *SessionFS) ReadDir(ctx context.Context, p string) ([]*Inode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resolved, dirNode, err := s.resolveLocked(p, true)
+	if err != nil {
+		return nil, err
+	}
+	if dirNode.Type != NodeDir {
+		return nil, ErrNotDir
+	}
+	if !s.hasPermLocked(dirNode, 04) {
+		return nil, ErrPermission
+	}
+
+	entriesMap := make(map[string]*Inode)
+	prefix := resolved
+	if prefix != "/" {
+		prefix += "/"
+	}
+
+	addFrom := func(source map[string]*Inode) {
+		for nodePath := range source {
+			if nodePath == resolved || !strings.HasPrefix(nodePath, prefix) {
+				continue
+			}
+			rest := strings.TrimPrefix(nodePath, prefix)
+			if rest == "" || strings.Contains(rest, "/") {
+				continue
+			}
+			live := s.rawNodeLocked(nodePath)
+			if live == nil {
+				continue
+			}
+			cp, err := s.materializeCopyLocked(nodePath, live)
+			if err != nil {
+				// Dynamic node may currently be inactive (e.g., /proc/<dead-pid>).
+				continue
+			}
+			entriesMap[rest] = cp
+		}
+	}
+
+	addFrom(s.base.nodes)
+	addFrom(s.overlay)
+
+	names := make([]string, 0, len(entriesMap))
+	for name := range entriesMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]*Inode, 0, len(names))
+	for _, name := range names {
+		out = append(out, entriesMap[name])
+	}
+	return out, nil
+}
+
+// Open opens a virtual file for reading and/or writing inside the CoW overlay.
+func (s *SessionFS) Open(ctx context.Context, p string, flags int, perm fs.FileMode) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	accMode := flags & 0x3
+	wantRead := accMode == os.O_RDONLY || accMode == os.O_RDWR
+	wantWrite := accMode == os.O_WRONLY || accMode == os.O_RDWR || flags&os.O_TRUNC != 0 || flags&os.O_APPEND != 0
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	resolved, n, err := s.resolveLocked(p, true)
+	if err != nil {
+		if err != ErrNotExist || flags&os.O_CREATE == 0 {
+			return nil, err
+		}
+		parentResolved, parentNode, perr := s.resolveParentLocked(p)
+		if perr != nil {
+			return nil, perr
+		}
+		if parentNode.Type != NodeDir {
+			return nil, ErrNotDir
+		}
+		if !s.hasPermLocked(parentNode, 03) {
+			return nil, ErrPermission
+		}
+		targetName := baseName(cleanVirtualPath(p))
+		if targetName == "/" || targetName == "" {
+			return nil, ErrInvalid
+		}
+		if parentResolved == "/" {
+			resolved = "/" + targetName
+		} else {
+			resolved = parentResolved + "/" + targetName
+		}
+		if perm == 0 {
+			perm = 0644
+		}
+		// Account fixed inode metadata cost for new overlay file.
+		if err := s.chargeDiffLocked(64); err != nil {
+			return nil, err
+		}
+		n = &Inode{
+			ID:      s.allocIDLocked(),
+			Name:    targetName,
+			Type:    NodeFile,
+			Mode:    perm & 0777,
+			UID:     s.actorUID,
+			GID:     s.actorGID,
+			ModTime: s.now(),
+		}
+		delete(s.deleted, resolved)
+		s.overlay[resolved] = n
+	} else {
+		if flags&os.O_CREATE != 0 && flags&os.O_EXCL != 0 {
+			return nil, ErrExist
+		}
+		if n.Type == NodeDir {
+			return nil, ErrIsDir
+		}
+		if wantRead && !s.hasPermLocked(n, 04) {
+			return nil, ErrPermission
+		}
+		if wantWrite && !s.hasPermLocked(n, 02) {
+			return nil, ErrPermission
+		}
+		if n.Type == NodeDynamic && wantWrite {
+			return nil, ErrPermission
+		}
+	}
+
+	content, err := s.nodeContentLocked(resolved, n)
+	if err != nil {
+		return nil, err
+	}
+
+	if !wantWrite {
+		return &vfsFile{
+			buf:      bytes.NewBuffer(content),
+			readable: true,
+		}, nil
+	}
+
+	if flags&os.O_TRUNC != 0 {
+		cowNode := cloneInode(n)
+		delta := -len(cowNode.Content)
+		cowNode.Content = nil
+		cowNode.ModTime = s.now()
+		if err := s.chargeDiffLocked(delta); err != nil {
+			return nil, err
+		}
+		s.overlay[resolved] = cowNode
+		content = nil
+	}
+
+	initial := append([]byte(nil), content...)
+	return &vfsFile{
+		buf:      bytes.NewBuffer(initial),
+		readable: wantRead,
+		writable: true,
+		appendAt: flags&os.O_APPEND != 0,
+		onWrite: func(pendingLen int) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			cur := s.rawNodeLocked(resolved)
+			curLen := 0
+			if cur != nil {
+				curLen = len(cur.Content)
+			}
+			if s.diffBytes+(pendingLen-curLen) > MaxSessionDiffBytes {
+				return ErrQuotaExceeded
+			}
+			return nil
+		},
+		onClose: func(finalData []byte) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			cur := s.rawNodeLocked(resolved)
+			if cur == nil {
+				return ErrNotExist
+			}
+			delta := len(finalData) - len(cur.Content)
+			if err := s.chargeDiffLocked(delta); err != nil {
+				return err
+			}
+			cow := cloneInode(cur)
+			cow.Content = append([]byte(nil), finalData...)
+			cow.ModTime = s.now()
+			delete(s.deleted, resolved)
+			s.overlay[resolved] = cow
+			return nil
+		},
+	}, nil
+}
+
+// Mkdir creates a new directory in the session CoW overlay.
+func (s *SessionFS) Mkdir(ctx context.Context, p string, perm fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, existing, err := s.resolveLocked(p, false); err == nil && existing != nil {
+		return ErrExist
+	} else if err != nil && err != ErrNotExist {
+		return err
+	}
+
+	parentResolved, parentNode, err := s.resolveParentLocked(p)
+	if err != nil {
+		return err
+	}
+	if parentNode.Type != NodeDir {
+		return ErrNotDir
+	}
+	if !s.hasPermLocked(parentNode, 03) {
+		return ErrPermission
+	}
+
+	name := baseName(cleanVirtualPath(p))
+	if name == "/" || name == "" {
+		return ErrExist
+	}
+	targetPath := path.Join(parentResolved, name)
+	if perm == 0 {
+		perm = 0755
+	}
+	if err := s.chargeDiffLocked(64); err != nil {
+		return err
+	}
+	delete(s.deleted, targetPath)
+	s.overlay[targetPath] = &Inode{
+		ID:       s.allocIDLocked(),
+		Name:     name,
+		Type:     NodeDir,
+		Mode:     perm,
+		UID:      s.actorUID,
+		GID:      s.actorGID,
+		ModTime:  s.now(),
+		Children: make(map[string]*Inode),
+	}
+	return nil
+}
+
+// Chmod updates permission mode bits on a virtual inode inside the CoW overlay.
+func (s *SessionFS) Chmod(ctx context.Context, p string, mode fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolved, n, err := s.resolveLocked(p, true)
+	if err != nil {
+		return err
+	}
+	if s.actorUID != 0 && s.actorUID != n.UID {
+		return ErrPermission
+	}
+	cow := cloneInode(n)
+	cow.Mode = mode
+	cow.ModTime = s.now()
+	s.overlay[resolved] = cow
+	return nil
+}
+
+// Chown updates UID and GID on a virtual inode inside the CoW overlay.
+func (s *SessionFS) Chown(ctx context.Context, p string, uid, gid uint32) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolved, n, err := s.resolveLocked(p, true)
+	if err != nil {
+		return err
+	}
+	if s.actorUID != 0 && (s.actorUID != n.UID || uid != n.UID) {
+		return ErrPermission
+	}
+	cow := cloneInode(n)
+	cow.UID = uid
+	cow.GID = gid
+	cow.ModTime = s.now()
+	s.overlay[resolved] = cow
+	return nil
+}
+
+// Remove deletes a virtual file, symlink, or empty directory from the CoW session view.
+func (s *SessionFS) Remove(ctx context.Context, p string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolved, n, err := s.resolveLocked(p, false)
+	if err != nil {
+		return err
+	}
+	if resolved == "/" {
+		return ErrPermission
+	}
+	parentResolved, parentNode, err := s.resolveParentLocked(resolved)
+	if err == nil && parentNode != nil && !s.hasPermLocked(parentNode, 03) {
+		return ErrPermission
+	}
+	_ = parentResolved
+	if n.Type == NodeDir && s.hasChildrenLocked(resolved) {
+		return fmt.Errorf("%w: directory not empty", ErrInvalid)
+	}
+	if ov, ok := s.overlay[resolved]; ok {
+		s.diffBytes -= len(ov.Content)
+		if s.diffBytes < 0 {
+			s.diffBytes = 0
+		}
+		delete(s.overlay, resolved)
+	}
+	s.deleted[resolved] = true
+	return nil
+}
+
+// Snapshot serializes the session's CoW diff state (overlay, tombstones, and processes) as JSON.
+func (s *SessionFS) Snapshot() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	type snapshotPayload struct {
+		DiffBytes int                   `json:"diff_bytes"`
+		Overlay   map[string]*Inode     `json:"overlay"`
+		Deleted   []string              `json:"deleted"`
+		Processes map[int]*ProcessEntry `json:"processes"`
+	}
+	deleted := make([]string, 0, len(s.deleted))
+	for p, ok := range s.deleted {
+		if ok {
+			deleted = append(deleted, p)
+		}
+	}
+	sort.Strings(deleted)
+
+	overlayCopy := make(map[string]*Inode, len(s.overlay))
+	for k, v := range s.overlay {
+		overlayCopy[k] = cloneInode(v)
+	}
+	procsCopy := make(map[int]*ProcessEntry, len(s.processes))
+	for pid, pr := range s.processes {
+		cp := *pr
+		procsCopy[pid] = &cp
+	}
+
+	return json.Marshal(snapshotPayload{
+		DiffBytes: s.diffBytes,
+		Overlay:   overlayCopy,
+		Deleted:   deleted,
+		Processes: procsCopy,
+	})
+}
+
+// ListProcesses returns a sorted snapshot of live processes in this session.
+func (s *SessionFS) ListProcesses(ctx context.Context) ([]ProcessEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ProcessEntry, 0, len(s.processes))
+	for _, p := range s.processes {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
+	return out, nil
+}
+
+// Kill delivers a virtual signal to pid and triggers any configured hook_on_kill.
+func (s *SessionFS) Kill(ctx context.Context, pid int, signal int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.processes[pid]
+	if !ok {
+		return ErrNotExist
+	}
+	if signal == 0 {
+		return nil
+	}
+	if p.Protected {
+		return ErrPermission
+	}
+	hookID := p.HookOnKill
+	delete(s.processes, pid)
+	if hookID != "" {
+		s.triggerHookLocked(hookID)
+	}
+	return nil
+}
+
+func (s *SessionFS) triggerHookLocked(hookID string) {
+	h, ok := s.base.hooks[hookID]
+	if !ok {
+		return
+	}
+	if h.UnlockPath != "" {
+		p := cleanVirtualPath(h.UnlockPath)
+		msg := h.Message
+		if msg != "" && !strings.HasSuffix(msg, "\n") {
+			msg += "\n"
+		}
+		delete(s.deleted, p)
+		existing := s.rawNodeLocked(p)
+		if existing != nil {
+			cow := cloneInode(existing)
+			cow.Content = append(cow.Content, []byte(msg)...)
+			cow.ModTime = s.now()
+			s.overlay[p] = cow
+		} else {
+			s.overlay[p] = &Inode{
+				ID:      s.allocIDLocked(),
+				Name:    baseName(p),
+				Type:    NodeFile,
+				Mode:    0644,
+				UID:     0,
+				GID:     0,
+				ModTime: s.now(),
+				Content: []byte(msg),
+			}
+		}
+	}
+}
+
+func (s *SessionFS) allocIDLocked() uint64 {
+	id := s.nextID
+	s.nextID++
+	return id
+}
+
+func (s *SessionFS) chargeDiffLocked(delta int) error {
+	if delta > 0 && s.diffBytes+delta > MaxSessionDiffBytes {
+		return ErrQuotaExceeded
+	}
+	s.diffBytes += delta
+	if s.diffBytes < 0 {
+		s.diffBytes = 0
+	}
+	return nil
+}
+
+func (s *SessionFS) rawNodeLocked(cleanPath string) *Inode {
+	if s.deleted[cleanPath] {
+		return nil
+	}
+	if n, ok := s.overlay[cleanPath]; ok {
+		return n
+	}
+	return s.base.nodes[cleanPath]
+}
+
+func (s *SessionFS) hasChildrenLocked(dirPath string) bool {
+	prefix := dirPath
+	if prefix != "/" {
+		prefix += "/"
+	}
+	for p := range s.base.nodes {
+		if p != dirPath && strings.HasPrefix(p, prefix) && s.rawNodeLocked(p) != nil {
+			return true
+		}
+	}
+	for p := range s.overlay {
+		if p != dirPath && strings.HasPrefix(p, prefix) && s.rawNodeLocked(p) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *SessionFS) resolveParentLocked(p string) (string, *Inode, error) {
+	cleaned := cleanVirtualPath(p)
+	if cleaned == "/" {
+		n := s.rawNodeLocked("/")
+		if n == nil {
+			return "", nil, ErrNotExist
+		}
+		return "/", n, nil
+	}
+	return s.resolveLocked(parentDir(cleaned), true)
+}
+
+func (s *SessionFS) resolveLocked(rawPath string, followLast bool) (string, *Inode, error) {
+	current := cleanVirtualPath(rawPath)
+	depth := 0
+
+	for {
+		if current == "/" {
+			n := s.rawNodeLocked("/")
+			if n == nil {
+				return "", nil, ErrNotExist
+			}
+			return "/", n, nil
+		}
+
+		parts := strings.Split(strings.TrimPrefix(current, "/"), "/")
+		built := ""
+		restarted := false
+
+		for i, seg := range parts {
+			isLast := i == len(parts)-1
+			built = built + "/" + seg
+			n := s.rawNodeLocked(built)
+			if n == nil {
+				return "", nil, ErrNotExist
+			}
+			if n.Type == NodeSymlink && (!isLast || followLast) {
+				depth++
+				if depth > MaxSymlinkDepth {
+					return "", nil, ErrSymlinkLoop
+				}
+				target := n.Target
+				var next string
+				if strings.HasPrefix(target, "/") {
+					next = target
+				} else {
+					next = path.Join(parentDir(built), target)
+				}
+				if !isLast {
+					next = path.Join(next, strings.Join(parts[i+1:], "/"))
+				}
+				current = cleanVirtualPath(next)
+				restarted = true
+				break
+			}
+			if !isLast && n.Type != NodeDir {
+				return "", nil, ErrNotDir
+			}
+		}
+
+		if !restarted {
+			n := s.rawNodeLocked(current)
+			if n == nil {
+				return "", nil, ErrNotExist
+			}
+			return current, n, nil
+		}
+	}
+}
+
+func (s *SessionFS) nodeContentLocked(resolvedPath string, n *Inode) ([]byte, error) {
+	if n.Type != NodeDynamic {
+		return append([]byte(nil), n.Content...), nil
+	}
+	return s.evalDynamicLocked(resolvedPath, n.HookID)
+}
+
+func (s *SessionFS) evalDynamicLocked(resolvedPath, hookID string) ([]byte, error) {
+	switch hookID {
+	case "proc_uptime":
+		elapsed := s.now().Sub(s.base.meta.BootTime).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		return []byte(fmt.Sprintf("%.2f %.2f\n", elapsed, elapsed*0.92)), nil
+	case "proc_412_cmdline":
+		p, ok := s.processes[412]
+		if !ok {
+			return nil, ErrNotExist
+		}
+		fields := strings.Fields(p.Command)
+		return []byte(strings.Join(fields, "\x00") + "\n"), nil
+	default:
+		if strings.HasPrefix(hookID, "proc_") && strings.HasSuffix(hookID, "_cmdline") {
+			rawPID := strings.TrimSuffix(strings.TrimPrefix(hookID, "proc_"), "_cmdline")
+			if pid, err := strconv.Atoi(rawPID); err == nil {
+				p, ok := s.processes[pid]
+				if !ok {
+					return nil, ErrNotExist
+				}
+				return []byte(strings.Join(strings.Fields(p.Command), "\x00") + "\n"), nil
+			}
+		}
+		if h, ok := s.base.hooks[hookID]; ok && h.Message != "" {
+			return []byte(h.Message + "\n"), nil
+		}
+		return nil, ErrNotExist
+	}
+}
+
+func (s *SessionFS) materializeCopyLocked(resolved string, n *Inode) (*Inode, error) {
+	cp := cloneInode(n)
+	if cp.Type == NodeDynamic {
+		content, err := s.evalDynamicLocked(resolved, cp.HookID)
+		if err != nil {
+			return nil, err
+		}
+		cp.Content = content
+	}
+	return cp, nil
+}
+
+func (s *SessionFS) hasPermLocked(n *Inode, want fs.FileMode) bool {
+	if s.actorUID == 0 {
+		return true
+	}
+	perm := n.Mode.Perm()
+	var shift uint
+	switch {
+	case s.actorUID == n.UID:
+		shift = 6
+	case s.actorGID == n.GID:
+		shift = 3
+	default:
+		shift = 0
+	}
+	return ((perm >> shift) & want) == want
+}
+
+func cloneInode(n *Inode) *Inode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	cp.Content = append([]byte(nil), n.Content...)
+	if n.Children != nil {
+		cp.Children = make(map[string]*Inode, len(n.Children))
+		for k, v := range n.Children {
+			cp.Children[k] = cloneInode(v)
+		}
+	}
+	return &cp
+}
+
+type vfsFile struct {
+	buf      *bytes.Buffer
+	readable bool
+	writable bool
+	appendAt bool
+	closed   bool
+	onWrite  func(pendingLen int) error
+	onClose  func(finalData []byte) error
+}
+
+func (f *vfsFile) Read(p []byte) (int, error) {
+	if f.closed {
+		return 0, ErrInvalid
+	}
+	if !f.readable {
+		return 0, ErrPermission
+	}
+	return f.buf.Read(p)
+}
+
+func (f *vfsFile) Write(p []byte) (int, error) {
+	if f.closed {
+		return 0, ErrInvalid
+	}
+	if !f.writable {
+		return 0, ErrPermission
+	}
+	pendingLen := f.buf.Len() + len(p)
+	if f.onWrite != nil {
+		if err := f.onWrite(pendingLen); err != nil {
+			return 0, err
+		}
+	}
+	return f.buf.Write(p)
+}
+
+func (f *vfsFile) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	if f.writable && f.onClose != nil {
+		return f.onClose(f.buf.Bytes())
+	}
+	return nil
+}

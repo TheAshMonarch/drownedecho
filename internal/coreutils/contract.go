@@ -46,9 +46,48 @@ type ExecContext struct {
 	Now      func() time.Time
 }
 
+var builtinRegistry = map[string]builtinFunc{
+	// Navigation & metadata
+	"ls":    cmdLs,
+	"cd":    cmdCd,
+	"pwd":   cmdPwd,
+	"stat":  cmdStat,
+	"find":  cmdFind,
+	"chmod": cmdChmod,
+	"chown": cmdChown,
+
+	// Text & binary forensics
+	"cat":     cmdCat,
+	"head":    cmdHead,
+	"tail":    cmdTail,
+	"grep":    cmdGrep,
+	"sort":    cmdSort,
+	"uniq":    cmdUniq,
+	"cut":     cmdCut,
+	"wc":      cmdWc,
+	"strings": cmdStrings,
+	"xxd":     cmdXxd,
+	"base64":  cmdBase64,
+
+	// Process & session
+	"ps":      cmdPs,
+	"kill":    cmdKill,
+	"env":     cmdEnv,
+	"id":      cmdID,
+	"whoami":  cmdWhoami,
+	"date":    cmdDate,
+	"history": cmdHistory,
+}
+
 // DispatchBuiltin executes a curated POSIX forensics builtin by name.
 // Returns (exitCode, true) if name is a recognized builtin, or (0, false) otherwise.
-// Agent 2 implements all builtins in internal/coreutils/ and wires them here.
 func DispatchBuiltin(ctx context.Context, execCtx *ExecContext, name string, args []string) (int, bool) {
-	return 0, false
+	fn, ok := builtinRegistry[name]
+	if !ok {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return fn(ctx, safeExecContext(execCtx), args), true
 }
