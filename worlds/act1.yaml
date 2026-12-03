@@ -1,7 +1,50 @@
 world:
   id: act1-abyssal-relay
-  title: "Act 1: Abyssal Relay Node 01"
+  title: "Drill 1: Live Process & Network/Exfil Triage"
   act: 1
+  difficulty: beginner
+  category: IR
+  estimated_minutes: 10
+  brief: >-
+    SOC ALERT — Outbound traffic from abyssal-relay-01 has spiked unexpectedly.
+    Identify the rogue process and its command-and-control endpoint, inspect the
+    staged artifacts to recover the operator override token and relay key, then
+    contain the exfiltration without disrupting the protected sonar-daemon.
+  hints:
+    - level: 1
+      title: Process and connection
+      body: "Start with `ps aux` and `ss -tunap`; compare process commands with the active connections to identify the suspicious PID and remote endpoint."
+    - level: 2
+      title: Staged artifacts
+      body: "Inspect `/var/spool/telemetry/exfil_chunk.bin` with `strings` or `xxd`, and decode `/opt/telemetry/packet.b64` with `base64 -d` to recover the override token."
+    - level: 3
+      title: Containment and recovery
+      body: "Terminate only PID 412, then inspect the vault key: use `chmod` to restore read access to `/opt/telemetry/vault/relay_key.enc` and record the relay key."
+  report_fields:
+    - id: rogue_pid
+      label: Rogue process PID
+    - id: c2_addr
+      label: C2 address
+    - id: override_token
+      label: Override token
+    - id: relay_key
+      label: Relay key
+  evaluation:
+    iocs:
+      - field_id: rogue_pid
+        label: Rogue process PID
+        expected: ["412"]
+      - field_id: c2_addr
+        label: C2 address
+        expected: ["198.51.100.44:9001"]
+      - field_id: override_token
+        label: Override token
+        expected: ["ECH0-7749-DROWNED"]
+      - field_id: relay_key
+        label: Relay key
+        expected: ["ECHO-DROWNED-7749-ABYSSAL"]
+    required_killed_pids: [412]
+    protected_pids: [1, 118, 247, 509]
   hostname: abyssal-relay-01
   default_user: investigator
   default_uid: 1000
@@ -20,6 +63,26 @@ world:
     USER: investigator
     SHELL: /bin/sh
     TERM: xterm-256color
+
+sockets:
+  - pid: 247
+    proto: tcp
+    program: sonar-daemon
+    state: LISTEN
+    local_addr: "10.44.0.12:8443"
+    remote_addr: ""
+  - pid: 118
+    proto: tcp
+    program: sshd
+    state: LISTEN
+    local_addr: "0.0.0.0:22"
+    remote_addr: ""
+  - pid: 412
+    proto: tcp
+    program: abyssal-exfil
+    state: ESTABLISHED
+    local_addr: "10.44.0.12:49218"
+    remote_addr: "198.51.100.44:9001"
 
 processes:
   - pid: 1

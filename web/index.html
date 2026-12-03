@@ -12,8 +12,16 @@
 </head>
 <body>
   <main class="console-shell">
-    <header><div class="brand"><span class="sigil">◉</span><div><h1>Echoes of the Drowned</h1><p>DEEP SEA FORENSICS TERMINAL</p></div></div><div class="connection"><span id="status-dot"></span><span id="status-label">CONNECTING</span></div></header>
-    <section class="terminal-frame" aria-label="Virtual investigation terminal"><div id="terminal"></div></section>
+    <header><div class="brand"><span class="sigil">◉</span><div><h1>Echoes of the Drowned</h1><p>DEEP SEA FORENSICS TERMINAL</p></div></div><div class="top-controls"><label for="scenario-select">SCENARIO</label><select id="scenario-select" aria-label="Scenario"></select><button id="reset-host" type="button">Reset Host</button><button id="toggle-console" type="button" aria-expanded="true">Hide Console</button><div class="connection"><span id="status-dot"></span><span id="status-label">CONNECTING</span></div></div></header>
+    <div class="workspace"><section class="terminal-frame" aria-label="Virtual investigation terminal"><div id="terminal"></div></section>
+      <aside id="incident-console" aria-label="Incident Console">
+        <div class="panel-title"><span>INCIDENT CONSOLE</span><span class="live-mark">● LIVE CASE</span></div>
+        <nav class="tabs" role="tablist" aria-label="Incident console sections"><button class="tab active" data-panel="brief-panel" role="tab" aria-selected="true">Brief &amp; Hints</button><button class="tab" data-panel="tools-panel" role="tab" aria-selected="false">Tools</button><button class="tab" data-panel="report-panel" role="tab" aria-selected="false">Incident Report</button></nav>
+        <section id="brief-panel" class="tab-panel active" role="tabpanel"><div id="scenario-meta" class="scenario-meta"></div><h2>Mission brief</h2><p id="scenario-brief" class="brief">Loading scenario…</p><div class="hint-heading"><h2>Progressive hints</h2><button id="next-hint" type="button">Show Next Hint</button></div><ol id="hint-list" class="hint-list"></ol></section>
+        <section id="tools-panel" class="tab-panel" role="tabpanel" hidden><h2>Tools cheat sheet</h2><dl class="tool-list"><dt>ps</dt><dd>List running processes; look for unfamiliar commands.</dd><dt>ss -tunap</dt><dd>Show listening and established network connections.</dd><dt>grep</dt><dd>Search log lines for an IP, username, or event.</dd><dt>find</dt><dd>Locate files by name or path.</dd><dt>strings</dt><dd>Read printable text embedded in a binary artifact.</dd><dt>base64 -d</dt><dd>Decode base64 data to inspect its contents.</dd><dt>xxd</dt><dd>View bytes in hexadecimal and ASCII.</dd><dt>stat</dt><dd>Inspect file permissions, owner, and timestamps.</dd><dt>chmod</dt><dd>Change file permissions when authorized.</dd><dt>kill</dt><dd>Stop a process by PID; check before terminating.</dd></dl></section>
+        <section id="report-panel" class="tab-panel" role="tabpanel" hidden><h2>Incident report</h2><p class="report-help">Record your findings, then submit for evaluation.</p><form id="report-form"><div id="report-fields"></div><button class="submit-report" type="submit">Submit Incident Report</button></form><div id="debrief" aria-live="polite"></div></section>
+      </aside>
+    </div>
     <footer><span>SECURE CHANNEL <b>ENCRYPTED</b></span><span>SESSION <b id="session-state">INITIALIZING</b></span><span>▴ ABYSSAL ARCHIVE / ACT I</span></footer>
   </main>
   <script src="app.js"></script>
