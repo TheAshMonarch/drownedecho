@@ -61,6 +61,12 @@ func BuildBaseWorld(m *WorldManifest) (*BaseWorld, error) {
 		return nil, fmt.Errorf("%w: nil manifest", ErrInvalid)
 	}
 	meta := m.World
+	if m.World.Env != nil {
+		meta.Env = make(map[string]string, len(m.World.Env))
+		for k, v := range m.World.Env {
+			meta.Env[k] = v
+		}
+	}
 	if meta.Hostname == "" {
 		meta.Hostname = "localhost"
 	}
@@ -158,11 +164,13 @@ func BuildBaseWorld(m *WorldManifest) (*BaseWorld, error) {
 		}
 
 		var children map[string]*Inode
-		if nodeType == NodeDir {
-			children = make(map[string]*Inode)
-			if existing, ok := w.nodes[p]; ok && existing.Type == NodeDir {
-				children = existing.Children
+		if existing, ok := w.nodes[p]; ok && existing.Type == NodeDir {
+			if nodeType != NodeDir {
+				return nil, fmt.Errorf("%w: %s", ErrIsDir, p)
 			}
+			children = existing.Children
+		} else if nodeType == NodeDir {
+			children = make(map[string]*Inode)
 		}
 
 		w.nodes[p] = &Inode{
