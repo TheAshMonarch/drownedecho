@@ -336,12 +336,15 @@ func (sr SessionRunner) Run(ctx context.Context, sessionID string, in io.Reader,
 		return err
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	// Drain resize events asynchronously so terminal resizes never block the server.
 	if resizeCh != nil {
 		go func() {
 			for {
 				select {
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
 				case _, ok := <-resizeCh:
 					if !ok {
@@ -361,20 +364,17 @@ func (sr SessionRunner) Run(ctx context.Context, sessionID string, in io.Reader,
 		return err
 	}
 
-	// Close an internal pipe on ctx cancellation so blocking reads unblock promptly on Shutdown.
-	inReader := in
-	if ctx != nil {
-		pr, pw := io.Pipe()
-		go func() {
-			_, copyErr := io.Copy(pw, in)
-			_ = pw.CloseWithError(copyErr)
-		}()
-		go func() {
-			<-ctx.Done()
-			_ = pr.CloseWithError(ctx.Err())
-		}()
-		inReader = pr
-	}
+	// Close an internal pipe on session end or ctx cancellation so blocking reads unblock promptly.
+	pr, pw := io.Pipe()
+	go func() {
+		_, copyErr := io.Copy(pw, in)
+		_ = pw.CloseWithError(copyErr)
+	}()
+	go func() {
+		<-runCtx.Done()
+		_ = pr.CloseWithError(ctx.Err())
+	}()
+	inReader := pr
 
 	var echoOut io.Writer
 	if sr.Echo {

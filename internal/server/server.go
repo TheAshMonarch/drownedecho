@@ -100,8 +100,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := "session-" + uintString(h.nextID.Add(1))
 	runDone := make(chan error, 1)
+	var closeOnce sync.Once
+	finishSession := func(runErr error) {
+		closeOnce.Do(func() {
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				sendError(runErr.Error())
+			}
+			_ = write(ServerFrame{Type: "status", Data: "closed"})
+			_ = inR.Close()
+			_ = conn.Close(websocket.StatusNormalClosure, "session closed")
+		})
+	}
 	go func() {
 		err := h.runner.Run(ctx, sessionID, inR, frameWriter{ctx: ctx, write: write}, resizeCh)
+		finishSession(err)
 		runDone <- err
 	}()
 	limiter := newTokenBucket(float64(h.config.InputBurst), h.config.InputRate)
@@ -141,11 +153,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sendError("unknown frame type")
 		}
 		select {
-		case err := <-runDone:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				sendError(err.Error())
-			}
-			_ = write(ServerFrame{Type: "status", Data: "closed"})
+		case <-runDone:
 			return
 		default:
 		}
@@ -155,12 +163,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	close(resizeCh)
 	select {
 	case err := <-runDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			sendError(err.Error())
-		}
+		finishSession(err)
 	case <-time.After(2 * time.Second):
 	}
-	_ = write(ServerFrame{Type: "status", Data: "closed"})
 }
 
 type frameWriter struct {
