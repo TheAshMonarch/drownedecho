@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -12,6 +15,27 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
+
+type mockCatalog struct {
+	*mockRunner
+	scenario string
+	evalID   string
+}
+
+func (m *mockCatalog) ListScenarios() []ScenarioInfo {
+	return []ScenarioInfo{{ID: "drill", Title: "Drill"}}
+}
+func (m *mockCatalog) RunScenario(ctx context.Context, scenarioID, sessionID string, in io.Reader, out io.Writer, resize <-chan PtySize) error {
+	m.scenario = scenarioID
+	return m.mockRunner.Run(ctx, sessionID, in, out, resize)
+}
+func (m *mockCatalog) EvaluateSession(_ context.Context, sessionID string, _ map[string]string) (EvaluationResult, error) {
+	m.evalID = sessionID
+	if sessionID != "active" {
+		return EvaluationResult{}, errors.New("session not active")
+	}
+	return EvaluationResult{Passed: true, Score: 1}, nil
+}
 
 type mockRunner struct {
 	started chan struct{}
@@ -83,6 +107,53 @@ func TestDecodeFrame(t *testing.T) {
 	}
 }
 
+func TestScenarioEndpointsAndWebSocketSelection(t *testing.T) {
+	cat := &mockCatalog{mockRunner: newMockRunner()}
+	h := NewHandler(cat, Config{})
+	req := httptest.NewRequest(http.MethodGet, "/api/scenarios", nil)
+	rec := httptest.NewRecorder()
+	h.HandleScenarios(rec, req)
+	var scenarios []ScenarioInfo
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &scenarios) != nil || len(scenarios) != 1 {
+		t.Fatalf("scenarios response: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/evaluate", strings.NewReader(`{"sessionId":"active","answers":{"x":"y"}}`))
+	rec = httptest.NewRecorder()
+	h.HandleEvaluate(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("evaluate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		method, body string
+		code         int
+	}{{"GET", `{}`, 405}, {"POST", `{}`, 400}, {"POST", `{"sessionId":"missing"}`, 404}} {
+		req = httptest.NewRequest(tc.method, "/api/evaluate", strings.NewReader(tc.body))
+		rec = httptest.NewRecorder()
+		h.HandleEvaluate(rec, req)
+		if rec.Code != tc.code {
+			t.Fatalf("evaluate %s %s status=%d want=%d", tc.method, tc.body, rec.Code, tc.code)
+		}
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/?scenario=drill", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	var f ServerFrame
+	for i := 0; i < 3; i++ {
+		if err := wsjson.Read(ctx, c, &f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cat.scenario != "drill" {
+		t.Fatalf("scenario=%q", cat.scenario)
+	}
+}
+
 func TestTokenBucket(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -122,6 +193,13 @@ func TestWebSocketSessionStreamingResizeAndDisconnect(t *testing.T) {
 	}
 	if status.Type != "status" || status.Data != "connected" {
 		t.Fatalf("handshake frame: %+v", status)
+	}
+	var session ServerFrame
+	if err = wsjson.Read(ctx, c, &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Type != "session" || session.Data == "" {
+		t.Fatalf("session frame: %+v", session)
 	}
 	var output ServerFrame
 	if err = wsjson.Read(ctx, c, &output); err != nil {
@@ -178,6 +256,7 @@ func TestWebSocketRateLimit(t *testing.T) {
 	var f ServerFrame
 	_ = wsjson.Read(ctx, c, &f)
 	_ = wsjson.Read(ctx, c, &f)
+	_ = wsjson.Read(ctx, c, &f)
 	if err = wsjson.Write(ctx, c, ClientFrame{Type: "input", Data: "ab"}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +283,9 @@ func TestWebSocketServerShutdownCancelsRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	var f ServerFrame
+	if err := wsjson.Read(ctx, c, &f); err != nil {
+		t.Fatal(err)
+	}
 	if err := wsjson.Read(ctx, c, &f); err != nil {
 		t.Fatal(err)
 	}
