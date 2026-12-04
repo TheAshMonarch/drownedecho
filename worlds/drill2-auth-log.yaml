@@ -1,0 +1,355 @@
+world:
+  id: drill2-auth-log
+  title: "Drill 2: Auth Log Triage (Brute Force)"
+  act: 2
+  difficulty: beginner
+  category: SOC
+  estimated_minutes: 10
+  hostname: abyssal-gateway-02
+  default_user: analyst
+  default_uid: 1000
+  default_gid: 1000
+  home_dir: /home/analyst
+  boot_time: 2099-11-15T00:00:00Z
+  motd: |
+    ================================================================
+      ABYSSAL GATEWAY 02 — SECURITY OPERATIONS TRAINING DRILL
+      Authentication anomaly review requested.
+    ================================================================
+    Read ~/README.txt and investigate /var/log/auth.log.
+  brief: >-
+    SOC ALERT — A burst of failed SSH logins was detected on abyssal-gateway-02.
+    Review the authentication timeline, identify the source address and account
+    that was compromised, and report the timestamp of the successful login.
+  env:
+    PATH: /bin:/usr/bin
+    HOME: /home/analyst
+    USER: analyst
+    SHELL: /bin/sh
+    TERM: xterm-256color
+
+processes:
+  - pid: 1
+    ppid: 0
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2099-11-15T00:00:00Z
+    command: "/sbin/init"
+    protected: true
+  - pid: 96
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2099-11-15T00:00:02Z
+    command: "/usr/sbin/cron -f"
+    protected: true
+  - pid: 118
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2099-11-15T00:00:05Z
+    command: "/usr/sbin/sshd -D"
+    protected: true
+  - pid: 332
+    ppid: 1
+    uid: 1002
+    user: telemetry_ops
+    tty: "?"
+    state: Sl
+    start_time: 2099-11-15T04:18:33Z
+    command: "/opt/telemetry/collector --uplink"
+    protected: false
+  - pid: 501
+    ppid: 118
+    uid: 1000
+    user: analyst
+    tty: pts/0
+    state: Ss
+    start_time: 2099-11-15T05:00:00Z
+    command: "-sh"
+    protected: true
+
+sockets:
+  - pid: 118
+    proto: tcp
+    program: sshd
+    state: LISTEN
+    local_addr: "0.0.0.0:22"
+    remote_addr: ""
+  - pid: 332
+    proto: tcp
+    program: collector
+    state: ESTABLISHED
+    local_addr: "10.44.0.22:41128"
+    remote_addr: "10.44.0.30:8443"
+
+hints:
+  - level: 1
+    title: Filter the log
+    body: "Use `grep` to narrow `/var/log/auth.log` to sshd events or the source address 203.0.113.77."
+  - level: 2
+    title: Extract useful fields
+    body: "Look at the fields in each sshd line: `cut` can isolate the timestamp or the `from` address after you filter the log."
+  - level: 3
+    title: Count and correlate
+    body: "Count repeated sources with `grep 'Failed password' /var/log/auth.log | cut -d' ' -f… | sort | uniq -c`; then compare the burst with the Accepted password event."
+report_fields:
+  - id: attacker_ip
+    label: Attacker IP address
+  - id: compromised_user
+    label: Compromised account
+  - id: compromise_time
+    label: Successful login time (UTC)
+evaluation:
+  iocs:
+    - field_id: attacker_ip
+      label: Attacker IP address
+      expected: ["203.0.113.77"]
+    - field_id: compromised_user
+      label: Compromised account
+      expected: ["telemetry_ops"]
+    - field_id: compromise_time
+      label: Successful login time
+      expected: ["04:18:33", "2099-11-15T04:18:33Z"]
+  required_killed_pids: []
+  protected_pids: [1, 96, 118, 501]
+
+files:
+  - path: /
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+  - path: /etc
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+  - path: /etc/hostname
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+    content: |
+      abyssal-gateway-02
+  - path: /etc/passwd
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+    content: |
+      root:x:0:0:root:/root:/bin/sh
+      analyst:x:1000:1000:SOC Analyst:/home/analyst:/bin/sh
+      telemetry_ops:x:1002:1002:Telemetry Operations:/opt/telemetry:/bin/false
+      syslog:x:101:103::/home/syslog:/bin/false
+      nobody:x:65534:65534:nobody:/nonexistent:/bin/false
+  - path: /etc/group
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+    content: |
+      root:x:0:
+      analyst:x:1000:
+      telemetry_ops:x:1002:
+      adm:x:4:syslog,analyst
+      systemd-journal:x:999:syslog
+  - path: /home
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+  - path: /home/analyst
+    type: dir
+    mode: "0750"
+    uid: 1000
+    gid: 1000
+    mtime: 2099-11-15T05:00:00Z
+  - path: /home/analyst/README.txt
+    type: file
+    mode: "0644"
+    uid: 1000
+    gid: 1000
+    mtime: 2099-11-15T05:00:00Z
+    content: |
+      AUTHENTICATION TRIAGE — ABYSSAL-GATEWAY-02
+      Review /var/log/auth.log for a suspicious SSH login burst.
+      Report the attacking IP, the account accessed, and the successful login time.
+      Suggested tools: grep, cut, sort, uniq -c.
+  - path: /var
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T00:00:00Z
+  - path: /var/log
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2099-11-15T05:01:00Z
+  - path: /var/log/syslog
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    mtime: 2099-11-15T05:01:00Z
+    content: |
+      2099-11-15T00:00:02Z abyssal-gateway-02 systemd[1]: Started Regular background program processing daemon.
+      2099-11-15T00:00:05Z abyssal-gateway-02 systemd[1]: Started OpenBSD Secure Shell server.
+      2099-11-15T00:00:08Z abyssal-gateway-02 systemd[1]: Started System Logging Service.
+      2099-11-15T04:18:33Z abyssal-gateway-02 systemd[1]: Started telemetry collector session for telemetry_ops.
+      2099-11-15T04:18:34Z abyssal-gateway-02 telemetry-collector[332]: Uplink session established from interactive login.
+      2099-11-15T05:00:00Z abyssal-gateway-02 systemd[1]: Started User Manager for UID 1000.
+  - path: /var/log/auth.log
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    mtime: 2099-11-15T05:01:00Z
+    content: |
+      2099-11-15T00:00:01Z abyssal-gateway-02 CRON[201]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:00:01Z abyssal-gateway-02 CRON[201]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:05:01Z abyssal-gateway-02 CRON[208]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:05:01Z abyssal-gateway-02 CRON[208]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:10:01Z abyssal-gateway-02 CRON[215]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:10:01Z abyssal-gateway-02 CRON[215]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:15:01Z abyssal-gateway-02 CRON[222]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:15:01Z abyssal-gateway-02 CRON[222]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:20:01Z abyssal-gateway-02 CRON[229]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:20:01Z abyssal-gateway-02 CRON[229]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:25:01Z abyssal-gateway-02 CRON[236]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:25:01Z abyssal-gateway-02 CRON[236]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:30:01Z abyssal-gateway-02 CRON[243]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:30:01Z abyssal-gateway-02 CRON[243]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:35:01Z abyssal-gateway-02 CRON[250]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:35:01Z abyssal-gateway-02 CRON[250]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:40:01Z abyssal-gateway-02 CRON[257]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:40:01Z abyssal-gateway-02 CRON[257]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:45:01Z abyssal-gateway-02 CRON[264]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:45:01Z abyssal-gateway-02 CRON[264]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:50:01Z abyssal-gateway-02 CRON[271]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:50:01Z abyssal-gateway-02 CRON[271]: pam_unix(cron:session): session closed for user root
+      2099-11-15T00:55:01Z abyssal-gateway-02 CRON[278]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T00:55:01Z abyssal-gateway-02 CRON[278]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:20:01Z abyssal-gateway-02 CRON[313]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:20:01Z abyssal-gateway-02 CRON[313]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:25:01Z abyssal-gateway-02 CRON[320]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:25:01Z abyssal-gateway-02 CRON[320]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:30:01Z abyssal-gateway-02 CRON[327]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:30:01Z abyssal-gateway-02 CRON[327]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:35:01Z abyssal-gateway-02 CRON[334]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:35:01Z abyssal-gateway-02 CRON[334]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:40:01Z abyssal-gateway-02 CRON[341]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:40:01Z abyssal-gateway-02 CRON[341]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:45:01Z abyssal-gateway-02 CRON[348]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:45:01Z abyssal-gateway-02 CRON[348]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:50:01Z abyssal-gateway-02 CRON[355]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:50:01Z abyssal-gateway-02 CRON[355]: pam_unix(cron:session): session closed for user root
+      2099-11-15T01:55:01Z abyssal-gateway-02 CRON[362]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T01:55:01Z abyssal-gateway-02 CRON[362]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:20:01Z abyssal-gateway-02 CRON[397]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:20:01Z abyssal-gateway-02 CRON[397]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:25:01Z abyssal-gateway-02 CRON[404]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:25:01Z abyssal-gateway-02 CRON[404]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:30:01Z abyssal-gateway-02 CRON[411]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:30:01Z abyssal-gateway-02 CRON[411]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:35:01Z abyssal-gateway-02 CRON[418]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:35:01Z abyssal-gateway-02 CRON[418]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:40:01Z abyssal-gateway-02 CRON[425]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:40:01Z abyssal-gateway-02 CRON[425]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:45:01Z abyssal-gateway-02 CRON[432]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:45:01Z abyssal-gateway-02 CRON[432]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:50:01Z abyssal-gateway-02 CRON[439]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:50:01Z abyssal-gateway-02 CRON[439]: pam_unix(cron:session): session closed for user root
+      2099-11-15T02:55:01Z abyssal-gateway-02 CRON[446]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T02:55:01Z abyssal-gateway-02 CRON[446]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:00:01Z abyssal-gateway-02 CRON[453]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:00:01Z abyssal-gateway-02 CRON[453]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:05:01Z abyssal-gateway-02 CRON[460]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:05:01Z abyssal-gateway-02 CRON[460]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:10:01Z abyssal-gateway-02 CRON[467]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:10:01Z abyssal-gateway-02 CRON[467]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:15:01Z abyssal-gateway-02 CRON[474]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:15:01Z abyssal-gateway-02 CRON[474]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:20:01Z abyssal-gateway-02 CRON[481]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:20:01Z abyssal-gateway-02 CRON[481]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:25:01Z abyssal-gateway-02 CRON[488]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:25:01Z abyssal-gateway-02 CRON[488]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:30:01Z abyssal-gateway-02 CRON[495]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:30:01Z abyssal-gateway-02 CRON[495]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:35:01Z abyssal-gateway-02 CRON[502]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:35:01Z abyssal-gateway-02 CRON[502]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:40:01Z abyssal-gateway-02 CRON[509]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:40:01Z abyssal-gateway-02 CRON[509]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:45:01Z abyssal-gateway-02 CRON[516]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:45:01Z abyssal-gateway-02 CRON[516]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:50:01Z abyssal-gateway-02 CRON[523]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:50:01Z abyssal-gateway-02 CRON[523]: pam_unix(cron:session): session closed for user root
+      2099-11-15T03:55:01Z abyssal-gateway-02 CRON[530]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T03:55:01Z abyssal-gateway-02 CRON[530]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:00:01Z abyssal-gateway-02 CRON[537]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:00:01Z abyssal-gateway-02 CRON[537]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:05:01Z abyssal-gateway-02 CRON[544]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:05:01Z abyssal-gateway-02 CRON[544]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:10:01Z abyssal-gateway-02 CRON[551]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:10:01Z abyssal-gateway-02 CRON[551]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:15:01Z abyssal-gateway-02 CRON[558]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:15:01Z abyssal-gateway-02 CRON[558]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:16:02Z abyssal-gateway-02 sshd[610]: Connection from 203.0.113.77 port 52001 on 10.44.0.22 port 22
+      2099-11-15T04:16:04Z abyssal-gateway-02 sshd[610]: Failed password for invalid user admin from 203.0.113.77 port 52001 ssh2
+      2099-11-15T04:16:10Z abyssal-gateway-02 sshd[611]: Failed password for invalid user admin from 203.0.113.77 port 52008 ssh2
+      2099-11-15T04:16:17Z abyssal-gateway-02 sshd[612]: Failed password for invalid user root from 203.0.113.77 port 52013 ssh2
+      2099-11-15T04:16:23Z abyssal-gateway-02 sshd[613]: Failed password for invalid user oracle from 203.0.113.77 port 52022 ssh2
+      2099-11-15T04:16:31Z abyssal-gateway-02 sshd[614]: Failed password for invalid user postgres from 203.0.113.77 port 52031 ssh2
+      2099-11-15T04:16:39Z abyssal-gateway-02 sshd[615]: Failed password for invalid user support from 203.0.113.77 port 52044 ssh2
+      2099-11-15T04:16:47Z abyssal-gateway-02 sshd[616]: Failed password for invalid user admin from 203.0.113.77 port 52057 ssh2
+      2099-11-15T04:16:55Z abyssal-gateway-02 sshd[617]: Failed password for invalid user test from 203.0.113.77 port 52066 ssh2
+      2099-11-15T04:17:02Z abyssal-gateway-02 sshd[618]: Failed password for telemetry_ops from 203.0.113.77 port 52079 ssh2
+      2099-11-15T04:17:10Z abyssal-gateway-02 sshd[619]: Failed password for telemetry_ops from 203.0.113.77 port 52088 ssh2
+      2099-11-15T04:17:18Z abyssal-gateway-02 sshd[620]: Failed password for telemetry_ops from 203.0.113.77 port 52096 ssh2
+      2099-11-15T04:17:26Z abyssal-gateway-02 sshd[621]: Failed password for telemetry_ops from 203.0.113.77 port 52105 ssh2
+      2099-11-15T04:17:34Z abyssal-gateway-02 sshd[622]: Failed password for telemetry_ops from 203.0.113.77 port 52117 ssh2
+      2099-11-15T04:17:42Z abyssal-gateway-02 sshd[623]: Failed password for telemetry_ops from 203.0.113.77 port 52124 ssh2
+      2099-11-15T04:17:50Z abyssal-gateway-02 sshd[624]: Failed password for telemetry_ops from 203.0.113.77 port 52139 ssh2
+      2099-11-15T04:17:58Z abyssal-gateway-02 sshd[625]: Failed password for telemetry_ops from 203.0.113.77 port 52148 ssh2
+      2099-11-15T04:18:06Z abyssal-gateway-02 sshd[626]: Failed password for telemetry_ops from 203.0.113.77 port 52156 ssh2
+      2099-11-15T04:18:14Z abyssal-gateway-02 sshd[627]: Failed password for telemetry_ops from 203.0.113.77 port 52162 ssh2
+      2099-11-15T04:18:22Z abyssal-gateway-02 sshd[628]: Failed password for telemetry_ops from 203.0.113.77 port 52173 ssh2
+      2099-11-15T04:18:30Z abyssal-gateway-02 sshd[629]: Failed password for telemetry_ops from 203.0.113.77 port 52181 ssh2
+      2099-11-15T04:18:33Z abyssal-gateway-02 sshd[630]: Accepted password for telemetry_ops from 203.0.113.77 port 52189 ssh2
+      2099-11-15T04:18:33Z abyssal-gateway-02 sshd[630]: pam_unix(sshd:session): session opened for user telemetry_ops(uid=1002) by (uid=0)
+      2099-11-15T04:18:34Z abyssal-gateway-02 systemd[1]: Started Session 84 of User telemetry_ops.
+      2099-11-15T04:18:36Z abyssal-gateway-02 sudo[632]: telemetry_ops : TTY=pts/1 ; PWD=/opt/telemetry ; USER=root ; COMMAND=/usr/bin/systemctl start telemetry-collector
+      2099-11-15T04:18:40Z abyssal-gateway-02 sshd[630]: pam_unix(sshd:session): session closed for user telemetry_ops
+      2099-11-15T04:20:01Z abyssal-gateway-02 CRON[701]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:20:01Z abyssal-gateway-02 CRON[701]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:25:01Z abyssal-gateway-02 CRON[708]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:25:01Z abyssal-gateway-02 CRON[708]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:30:01Z abyssal-gateway-02 CRON[715]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:30:01Z abyssal-gateway-02 CRON[715]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:35:01Z abyssal-gateway-02 CRON[722]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:35:01Z abyssal-gateway-02 CRON[722]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:40:01Z abyssal-gateway-02 CRON[729]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:40:01Z abyssal-gateway-02 CRON[729]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:45:01Z abyssal-gateway-02 CRON[736]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:45:01Z abyssal-gateway-02 CRON[736]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:50:01Z abyssal-gateway-02 CRON[743]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:50:01Z abyssal-gateway-02 CRON[743]: pam_unix(cron:session): session closed for user root
+      2099-11-15T04:55:01Z abyssal-gateway-02 CRON[750]: pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+      2099-11-15T04:55:01Z abyssal-gateway-02 CRON[750]: pam_unix(cron:session): session closed for user root
+      2099-11-15T05:00:00Z abyssal-gateway-02 sshd[501]: Accepted publickey for analyst from 10.44.0.5 port 44001 ssh2
+      2099-11-15T05:00:00Z abyssal-gateway-02 sshd[501]: pam_unix(sshd:session): session opened for user analyst(uid=1000) by (uid=0)
+      2099-11-15T05:01:00Z abyssal-gateway-02 sudo[802]: analyst : TTY=pts/0 ; PWD=/home/analyst ; USER=root ; COMMAND=/usr/bin/tail -n 20 /var/log/auth.log
