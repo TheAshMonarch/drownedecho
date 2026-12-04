@@ -14,8 +14,13 @@ type netOptions struct{ tcp, udp, typeSet, listen, all, process bool }
 
 func parseNetOptions(ec *ExecContext, cmd string, args []string) (netOptions, int) {
 	o := netOptions{}
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
+			if i+1 < len(args) {
+				writeErrf(ec, "%s: unexpected argument '%s'\n", cmd, args[i+1])
+				return o, 2
+			}
 			break
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
@@ -82,6 +87,16 @@ func selectedSockets(sockets []Socket, o netOptions) []Socket {
 	return out
 }
 
+func formatPeerAddr(s Socket) string {
+	if strings.TrimSpace(s.RemoteAddr) != "" {
+		return s.RemoteAddr
+	}
+	if strings.HasPrefix(s.LocalAddr, "[") || strings.Contains(s.LocalAddr, "::") {
+		return "[::]:*"
+	}
+	return "0.0.0.0:*"
+}
+
 func cmdSs(ctx context.Context, ec *ExecContext, args []string) int {
 	o, code := parseNetOptions(ec, "ss", args)
 	if code != 0 {
@@ -92,18 +107,19 @@ func cmdSs(ctx context.Context, ec *ExecContext, args []string) int {
 		return code
 	}
 	if o.process {
-		writeOutf(ec, "Netid  State       Local Address:Port      Peer Address:Port      Process\n")
+		writeOutf(ec, "%-6s %-11s %-24s %-24s %s\n", "Netid", "State", "Local Address:Port", "Peer Address:Port", "Process")
 	} else {
-		writeOutf(ec, "Netid  State       Local Address:Port      Peer Address:Port\n")
+		writeOutf(ec, "%-6s %-11s %-24s %s\n", "Netid", "State", "Local Address:Port", "Peer Address:Port")
 	}
 	for _, s := range selectedSockets(sockets, o) {
 		if ctx.Err() != nil {
 			return ctxExitCode(ctx)
 		}
-		if o.process {
-			writeOutf(ec, "%-6s %-11s %-24s %-24s users:((\"%s\",pid=%d))\n", strings.ToLower(s.Proto), s.State, s.LocalAddr, s.RemoteAddr, s.Program, s.PID)
+		peer := formatPeerAddr(s)
+		if o.process && (s.PID > 0 || s.Program != "") {
+			writeOutf(ec, "%-6s %-11s %-24s %-24s users:((\"%s\",pid=%d))\n", strings.ToLower(s.Proto), s.State, s.LocalAddr, peer, s.Program, s.PID)
 		} else {
-			writeOutf(ec, "%-6s %-11s %-24s %s\n", strings.ToLower(s.Proto), s.State, s.LocalAddr, s.RemoteAddr)
+			writeOutf(ec, "%-6s %-11s %-24s %s\n", strings.ToLower(s.Proto), s.State, s.LocalAddr, peer)
 		}
 	}
 	return 0
@@ -127,10 +143,15 @@ func cmdNetstat(ctx context.Context, ec *ExecContext, args []string) int {
 		if ctx.Err() != nil {
 			return ctxExitCode(ctx)
 		}
+		peer := formatPeerAddr(s)
 		if o.process {
-			writeOutf(ec, "%-5s %-23s %-23s %-11s %d/%s\n", strings.ToLower(s.Proto), s.LocalAddr, s.RemoteAddr, s.State, s.PID, s.Program)
+			procCol := "-"
+			if s.PID > 0 || s.Program != "" {
+				procCol = fmt.Sprintf("%d/%s", s.PID, s.Program)
+			}
+			writeOutf(ec, "%-5s %-23s %-23s %-11s %s\n", strings.ToLower(s.Proto), s.LocalAddr, peer, s.State, procCol)
 		} else {
-			writeOutf(ec, "%-5s %-23s %-23s %s\n", strings.ToLower(s.Proto), s.LocalAddr, s.RemoteAddr, s.State)
+			writeOutf(ec, "%-5s %-23s %-23s %s\n", strings.ToLower(s.Proto), s.LocalAddr, peer, s.State)
 		}
 	}
 	return 0

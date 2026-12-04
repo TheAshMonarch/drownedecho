@@ -516,7 +516,7 @@ func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 			writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrIsDir))
 			return 0, true
 		}
-		if !hasPerm(info, ec.UID, ec.GID, 4) {
+		if !hasPermCtx(ctx, ec, info, 4) {
 			writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrPermission))
 			return 0, true
 		}
@@ -554,7 +554,7 @@ func grepPath(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 		return total, hadErr
 	}
 
-	if !hasPerm(info, ec.UID, ec.GID, 4) {
+	if !hasPermCtx(ctx, ec, info, 4) {
 		writeErrf(ec, "grep: %s: %s\n", displayPath, formatVFSError(vfs.ErrPermission))
 		return 0, true
 	}

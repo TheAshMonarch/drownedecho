@@ -114,7 +114,7 @@ func cmdCd(ctx context.Context, ec *ExecContext, args []string) int {
 		writeErrf(ec, "cd: %s: %s\n", targetArg, formatVFSError(vfs.ErrNotDir))
 		return 1
 	}
-	if !hasPerm(info, ec.UID, ec.GID, 1) {
+	if !hasPermCtx(ctx, ec, info, 1) {
 		writeErrf(ec, "cd: %s: %s\n", targetArg, formatVFSError(vfs.ErrPermission))
 		return 1
 	}
@@ -274,7 +274,7 @@ func listDir(ctx context.Context, ec *ExecContext, idDB *identityDB, displayPath
 	if showHeader {
 		fmt.Fprintf(ec.Stdout, "%s:\n", displayPath)
 	}
-	if !hasPerm(dirInfo, ec.UID, ec.GID, 4) {
+	if !hasPermCtx(ctx, ec, dirInfo, 4) {
 		writeErrf(ec, "ls: cannot open directory '%s': %s\n", displayPath, formatVFSError(vfs.ErrPermission))
 		return 1
 	}
@@ -633,7 +633,7 @@ func walkFind(ctx context.Context, ec *ExecContext, displayPath, resolvedPath st
 	if opts.hasMaxDepth && depth >= opts.maxDepth {
 		return 0
 	}
-	if !hasPerm(info, ec.UID, ec.GID, 4) {
+	if !hasPermCtx(ctx, ec, info, 4) {
 		writeErrf(ec, "find: '%s': %s\n", displayPath, formatVFSError(vfs.ErrPermission))
 		return 1
 	}
@@ -798,7 +798,7 @@ func applyChmod(ctx context.Context, ec *ExecContext, display, resolved, modeSpe
 	if !recursive || info.Type != vfs.NodeDir {
 		return 0
 	}
-	if !hasPerm(info, ec.UID, ec.GID, 4) {
+	if !hasPermCtx(ctx, ec, info, 4) {
 		writeErrf(ec, "chmod: cannot read directory '%s': %s\n", display, formatVFSError(vfs.ErrPermission))
 		return 1
 	}

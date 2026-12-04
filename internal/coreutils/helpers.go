@@ -171,7 +171,7 @@ func readInputSource(ctx context.Context, ec *ExecContext, cmd, name string) ([]
 	if info.Type == vfs.NodeDir {
 		return nil, vfs.ErrIsDir
 	}
-	if !hasPerm(info, ec.UID, ec.GID, 4) {
+	if !hasPermCtx(ctx, ec, info, 4) {
 		return nil, vfs.ErrPermission
 	}
 	rc, err := ec.FS.Open(ctx, resolved, openReadOnly, 0)
@@ -401,6 +401,36 @@ func hasPerm(inode *vfs.Inode, uid, gid uint32, want fs.FileMode) bool {
 		shift = 0
 	}
 	return ((perm >> shift) & want) == want
+}
+
+// hasPermCtx checks permissions while also honoring supplementary /etc/group memberships.
+func hasPermCtx(ctx context.Context, ec *ExecContext, inode *vfs.Inode, want fs.FileMode) bool {
+	if ec == nil {
+		return hasPerm(inode, 0, 0, want)
+	}
+	if ec.UID == 0 {
+		return true
+	}
+	perm := inode.Mode.Perm()
+	if ec.UID == inode.UID {
+		return ((perm >> 6) & want) == want
+	}
+	grpOK := ((perm >> 3) & want) == want
+	othOK := (perm & want) == want
+	if ec.GID == inode.GID {
+		return grpOK
+	}
+	if grpOK == othOK {
+		return othOK
+	}
+	db := loadIdentityDB(ctx, ec)
+	uname := db.userName(ec, ec.UID)
+	for _, g := range db.groupsForUser(ec, uname, ec.GID) {
+		if g.gid == inode.GID {
+			return grpOK
+		}
+	}
+	return othOK
 }
 
 // formatModeString formats an Inode type and permission bits as a 10-character POSIX ls mode string.
