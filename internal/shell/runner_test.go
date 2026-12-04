@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"go/parser"
 	"go/token"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/theashmonarch/echoes-of-the-drowned/internal/coreutils"
 	"github.com/theashmonarch/echoes-of-the-drowned/internal/server"
 	"github.com/theashmonarch/echoes-of-the-drowned/internal/vfs"
 )
@@ -483,5 +485,532 @@ func TestSessionRunnerContextCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run() did not exit promptly after context cancellation")
+	}
+}
+
+type staticSocketLister struct {
+	sockets []coreutils.Socket
+}
+
+func (l staticSocketLister) ListSockets(_ context.Context) ([]coreutils.Socket, error) {
+	out := make([]coreutils.Socket, len(l.sockets))
+	copy(out, l.sockets)
+	return out, nil
+}
+
+func buildDrillWorld(t *testing.T, yamlText string) *vfs.BaseWorld {
+	t.Helper()
+	w, err := vfs.LoadWorldYAML([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("LoadWorldYAML: %v", err)
+	}
+	return w
+}
+
+func TestSocketAdapterWiringAndShellKillFiltering(t *testing.T) {
+	world := buildDrillWorld(t, `
+world:
+  id: shell-sockets
+  hostname: relay-sock
+  default_user: root
+  default_uid: 0
+  default_gid: 0
+processes:
+  - pid: 118
+    ppid: 1
+    uid: 0
+    user: root
+    command: "/usr/sbin/sshd -D"
+    protected: true
+  - pid: 412
+    ppid: 1
+    uid: 1001
+    user: sonar_svc
+    command: "/tmp/.cache/abyssal-exfil"
+    protected: false
+sockets:
+  - proto: tcp
+    local_addr: "0.0.0.0:22"
+    remote_addr: "0.0.0.0:0"
+    state: LISTEN
+    pid: 118
+    program: sshd
+  - proto: tcp
+    local_addr: "10.44.0.12:51944"
+    remote_addr: "198.51.100.44:9001"
+    state: ESTAB
+    pid: 412
+    program: abyssal-exfil
+  - proto: udp
+    local_addr: "0.0.0.0:68"
+    remote_addr: "0.0.0.0:0"
+    state: UNCONN
+    pid: 0
+`)
+
+	meta := world.Meta()
+	sfs := vfs.NewSession(world, vfs.WithActor(meta.DefaultUID, meta.DefaultGID))
+	sess, err := NewSession(SessionConfig{FS: sfs, Meta: meta})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if sess.sockets == nil {
+		t.Fatal("expected Session.sockets adapter to be wired from *vfs.SessionFS")
+	}
+
+	ctx := context.Background()
+	before, err := sess.sockets.ListSockets(ctx)
+	if err != nil {
+		t.Fatalf("ListSockets before kill: %v", err)
+	}
+	if len(before) != 3 {
+		t.Fatalf("ListSockets before kill = %+v, want 3 sockets", before)
+	}
+	if before[1].RemoteAddr != "198.51.100.44:9001" || before[1].PID != 412 || before[1].Program != "abyssal-exfil" {
+		t.Fatalf("unexpected converted coreutils.Socket: %+v", before[1])
+	}
+
+	var stdout, stderr bytes.Buffer
+	if _, err := sess.Exec(ctx, "kill 412", &stdout, &stderr); err != nil {
+		t.Fatalf("Exec(kill 412): %v (stderr=%q)", err, stderr.String())
+	}
+
+	after, err := sess.sockets.ListSockets(ctx)
+	if err != nil {
+		t.Fatalf("ListSockets after kill: %v", err)
+	}
+	if len(after) != 2 {
+		t.Fatalf("ListSockets after kill = %+v, want 2 sockets", after)
+	}
+	for _, sk := range after {
+		if sk.PID == 412 {
+			t.Fatalf("expected PID 412 socket to be filtered out after kill, got %+v", after)
+		}
+	}
+
+	// Custom Sockets override in SessionConfig takes precedence when supplied.
+	override := staticSocketLister{sockets: []coreutils.Socket{{Proto: "tcp", LocalAddr: "127.0.0.1:9999", State: "LISTEN", PID: 1}}}
+	customSess, err := NewSession(SessionConfig{FS: sfs, Meta: meta, Sockets: override})
+	if err != nil {
+		t.Fatalf("NewSession custom sockets: %v", err)
+	}
+	gotCustom, err := customSess.sockets.ListSockets(ctx)
+	if err != nil || len(gotCustom) != 1 || gotCustom[0].LocalAddr != "127.0.0.1:9999" {
+		t.Fatalf("custom Sockets override = %+v, %v", gotCustom, err)
+	}
+}
+
+func TestScenarioCatalogValidationAndListing(t *testing.T) {
+	wAct2 := buildDrillWorld(t, `
+world:
+  id: b-trench-beacon
+  title: "Act 2: Trench Beacon"
+  act: 2
+  difficulty: hard
+  category: Network Forensics
+  estimated_minutes: 20
+  brief: "Investigate anomalous beacon."
+  hints:
+    - level: 2
+      title: "Second hint"
+      body: "Inspect process cmdline"
+    - level: 1
+      title: "First hint"
+      body: "Inspect sockets"
+  report_fields:
+    - id: beacon_ip
+      label: "Beacon IP"
+      placeholder: "x.x.x.x"
+      kind: text
+  evaluation:
+    iocs:
+      - field_id: beacon_ip
+        expected: ["TOP-SECRET-203.0.113.77"]
+    required_killed_pids: [777]
+    required_removed_paths: ["/tmp/.secret_implant"]
+`)
+	wAct1Z := buildDrillWorld(t, `
+world:
+  id: z-ssh-intrusion
+  title: "Act 1: SSH Intrusion"
+  act: 1
+  difficulty: medium
+  category: Host Triage
+  estimated_minutes: 15
+`)
+	wAct1A := buildDrillWorld(t, `
+world:
+  id: a-abyssal-relay
+  title: "Act 1: Abyssal Relay"
+  act: 1
+  difficulty: easy
+  category: Incident Containment
+  estimated_minutes: 10
+`)
+	wMissingID, err := vfs.BuildBaseWorld(&vfs.WorldManifest{})
+	if err != nil {
+		t.Fatalf("BuildBaseWorld empty: %v", err)
+	}
+
+	errCases := []struct {
+		name   string
+		worlds []*vfs.BaseWorld
+	}{
+		{name: "nil slice", worlds: nil},
+		{name: "empty slice", worlds: []*vfs.BaseWorld{}},
+		{name: "nil world entry", worlds: []*vfs.BaseWorld{wAct1A, nil}},
+		{name: "missing scenario id", worlds: []*vfs.BaseWorld{wMissingID}},
+		{name: "duplicate scenario id", worlds: []*vfs.BaseWorld{wAct1A, wAct1A}},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewScenarioCatalog(tc.worlds); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	cat, err := NewScenarioCatalog([]*vfs.BaseWorld{wAct2, wAct1Z, wAct1A})
+	if err != nil {
+		t.Fatalf("NewScenarioCatalog: %v", err)
+	}
+
+	scenarios := cat.ListScenarios()
+	if len(scenarios) != 3 {
+		t.Fatalf("len(ListScenarios) = %d, want 3", len(scenarios))
+	}
+	gotOrder := []string{scenarios[0].ID, scenarios[1].ID, scenarios[2].ID}
+	wantOrder := []string{"a-abyssal-relay", "z-ssh-intrusion", "b-trench-beacon"}
+	if strings.Join(gotOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("ListScenarios order = %v, want %v (ordered by Act then ID)", gotOrder, wantOrder)
+	}
+
+	act2Info := scenarios[2]
+	if len(act2Info.Hints) != 2 || act2Info.Hints[0].Level != 1 || act2Info.Hints[1].Level != 2 {
+		t.Fatalf("expected sorted hints on b-trench-beacon, got %+v", act2Info.Hints)
+	}
+	if len(act2Info.ReportFields) != 1 || act2Info.ReportFields[0].ID != "beacon_ip" {
+		t.Fatalf("unexpected report fields: %+v", act2Info.ReportFields)
+	}
+
+	// Ensure Evaluation answers/secrets are NEVER exposed in ListScenarios JSON.
+	rawJSON, err := json.Marshal(scenarios)
+	if err != nil {
+		t.Fatalf("json.Marshal(scenarios): %v", err)
+	}
+	for _, forbidden := range []string{"TOP-SECRET-203.0.113.77", ".secret_implant", "777", "evaluation"} {
+		if strings.Contains(string(rawJSON), forbidden) {
+			t.Fatalf("ListScenarios leaked %q in payload: %s", forbidden, string(rawJSON))
+		}
+	}
+
+	// Defensive copy check on ListScenarios.
+	scenarios[0].Title = "HIJACKED"
+	scenarios[2].Hints[0].Body = "HIJACKED"
+	fresh := cat.ListScenarios()
+	if fresh[0].Title == "HIJACKED" || fresh[2].Hints[0].Body == "HIJACKED" {
+		t.Fatal("ListScenarios returned mutable internal state")
+	}
+}
+
+func TestScenarioCatalogRunAndEvaluateLifecycle(t *testing.T) {
+	drillA := buildDrillWorld(t, `
+world:
+  id: drill-alpha
+  title: "Drill Alpha"
+  act: 2
+  hostname: alpha-node
+  default_user: analyst
+  default_uid: 1000
+  default_gid: 1000
+  motd: "WELCOME ALPHA"
+  evaluation:
+    iocs:
+      - field_id: c2_host
+        label: "C2 Host"
+        expected: ["198.51.100.44:9001"]
+      - field_id: token
+        label: "Token"
+        expected: ["ECH0-ALPHA"]
+        match_mode: case_insensitive
+    required_killed_pids: [412]
+    protected_pids: [247]
+processes:
+  - pid: 247
+    ppid: 1
+    uid: 1001
+    user: svc
+    command: "/opt/sonar-daemon"
+    protected: false
+  - pid: 412
+    ppid: 1
+    uid: 1001
+    user: svc
+    command: "/tmp/exfil"
+    protected: false
+`)
+	drillB := buildDrillWorld(t, `
+world:
+  id: drill-beta
+  title: "Drill Beta"
+  act: 1
+  hostname: beta-node
+  default_user: responder
+  default_uid: 1000
+  default_gid: 1000
+  motd: "WELCOME BETA"
+  evaluation:
+    iocs:
+      - field_id: rogue_cmd
+        label: "Rogue Binary"
+        expected: ["cryptominer"]
+        match_mode: contains
+    required_killed_pids: [615]
+    protected_pids: [200]
+processes:
+  - pid: 200
+    ppid: 1
+    uid: 1001
+    user: web
+    command: "/usr/sbin/nginx"
+    protected: false
+  - pid: 615
+    ppid: 1
+    uid: 1001
+    user: web
+    command: "/var/tmp/.x/cryptominer --threads=4"
+    protected: false
+`)
+
+	// Pass drillA first so SessionRunner.Run runs drillA (the first world).
+	cat, err := NewScenarioCatalog([]*vfs.BaseWorld{drillA, drillB})
+	if err != nil {
+		t.Fatalf("NewScenarioCatalog: %v", err)
+	}
+	cat.Echo = false
+
+	ctx := context.Background()
+
+	t.Run("unknown scenario and inactive session errors", func(t *testing.T) {
+		var out bytes.Buffer
+		err := cat.RunScenario(ctx, "does-not-exist", "s-missing", strings.NewReader("exit\n"), &out, nil)
+		if !errors.Is(err, vfs.ErrNotExist) {
+			t.Fatalf("RunScenario(unknown) = %v, want vfs.ErrNotExist", err)
+		}
+		if _, err := cat.EvaluateSession(ctx, "s-inactive", nil); !errors.Is(err, vfs.ErrNotExist) {
+			t.Fatalf("EvaluateSession(inactive) = %v, want vfs.ErrNotExist", err)
+		}
+	})
+
+	t.Run("SessionRunner.Run runs first world and cleans up registration on exit", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- cat.Run(ctx, "default-sess", inR, outW, nil)
+			_ = outW.Close()
+		}()
+
+		// Wait until initial prompt arrives, proving session is registered and running first world (drillA).
+		buf := make([]byte, 512)
+		n, rerr := outR.Read(buf)
+		if rerr != nil {
+			t.Fatalf("read banner: %v", rerr)
+		}
+		if !strings.Contains(string(buf[:n]), "WELCOME ALPHA") {
+			t.Fatalf("expected WELCOME ALPHA from first world, got %q", string(buf[:n]))
+		}
+		// Drain remaining output asynchronously.
+		go func() { _, _ = io.Copy(io.Discard, outR) }()
+
+		// Before killing PID 412, evaluation should be incomplete.
+		preEval, err := cat.EvaluateSession(ctx, "default-sess", map[string]string{
+			"c2_host": "198.51.100.44:9001",
+			"token":   "ech0-alpha",
+		})
+		if err != nil {
+			t.Fatalf("EvaluateSession before kill: %v", err)
+		}
+		if preEval.Passed || preEval.Score != 2 || preEval.MaxScore != 3 {
+			t.Fatalf("unexpected pre-kill eval: %+v", preEval)
+		}
+
+		// Kill PID 412 and wait for command execution by probing until score updates.
+		_, _ = io.WriteString(inW, "kill 412\n")
+		var postEval server.EvaluationResult
+		for i := 0; i < 50; i++ {
+			postEval, err = cat.EvaluateSession(ctx, "default-sess", map[string]string{
+				"c2_host": " 198.51.100.44:9001 ",
+				"token":   "ech0-alpha",
+			})
+			if err == nil && postEval.Passed {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !postEval.Passed || postEval.Score != 3 || postEval.MaxScore != 3 || len(postEval.CollateralDamage) != 0 {
+			t.Fatalf("expected Passed=true after kill 412, got %+v (err=%v)", postEval, err)
+		}
+
+		// Exit session and verify cleanup from active session map.
+		_, _ = io.WriteString(inW, "exit\n")
+		_ = inW.Close()
+		if runErr := <-done; runErr != nil {
+			t.Fatalf("Run returned error: %v", runErr)
+		}
+		if _, err := cat.EvaluateSession(ctx, "default-sess", nil); !errors.Is(err, vfs.ErrNotExist) {
+			t.Fatalf("expected session cleanup after Run exit, got err=%v", err)
+		}
+	})
+
+	t.Run("concurrent RunScenario sessions isolate evaluation and collateral damage", func(t *testing.T) {
+		in1R, in1W := io.Pipe()
+		in2R, in2W := io.Pipe()
+		var out1, out2 syncBuffer
+		done1 := make(chan error, 1)
+		done2 := make(chan error, 1)
+
+		go func() {
+			done1 <- cat.RunScenario(ctx, "drill-beta", "sess-clean", in1R, &out1, nil)
+		}()
+		go func() {
+			done2 <- cat.RunScenario(ctx, "drill-beta", "sess-collateral", in2R, &out2, nil)
+		}()
+
+		waitForSubstring := func(sb *syncBuffer, want string) {
+			t.Helper()
+			for i := 0; i < 100; i++ {
+				if strings.Contains(sb.String(), want) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %q in %q", want, sb.String())
+		}
+
+		waitForSubstring(&out1, "WELCOME BETA")
+		waitForSubstring(&out2, "WELCOME BETA")
+
+		// Session 1 cleanly kills only rogue PID 615; Session 2 kills both 615 and protected 200.
+		_, _ = io.WriteString(in1W, "kill 615 && echo DONE_1\n")
+		_, _ = io.WriteString(in2W, "kill 615 && kill 200 && echo DONE_2\n")
+		waitForSubstring(&out1, "DONE_1")
+		waitForSubstring(&out2, "DONE_2")
+
+		res1, err := cat.EvaluateSession(ctx, "sess-clean", map[string]string{
+			"rogue_cmd": "/var/tmp/.x/cryptominer",
+		})
+		if err != nil {
+			t.Fatalf("EvaluateSession(sess-clean): %v", err)
+		}
+		if !res1.Passed || res1.Score != 2 || res1.MaxScore != 2 || len(res1.CollateralDamage) != 0 {
+			t.Fatalf("expected sess-clean to pass, got %+v", res1)
+		}
+
+		res2, err := cat.EvaluateSession(ctx, "sess-collateral", map[string]string{
+			"rogue_cmd": "/var/tmp/.x/cryptominer",
+		})
+		if err != nil {
+			t.Fatalf("EvaluateSession(sess-collateral): %v", err)
+		}
+		if res2.Passed || len(res2.CollateralDamage) != 1 {
+			t.Fatalf("expected sess-collateral to fail with collateral damage, got %+v", res2)
+		}
+
+		_, _ = io.WriteString(in1W, "exit\n")
+		_, _ = io.WriteString(in2W, "exit\n")
+		_ = in1W.Close()
+		_ = in2W.Close()
+		if err := <-done1; err != nil {
+			t.Fatalf("sess-clean RunScenario: %v", err)
+		}
+		if err := <-done2; err != nil {
+			t.Fatalf("sess-collateral RunScenario: %v", err)
+		}
+	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestAccessHandlerSupplementaryGroup(t *testing.T) {
+	world := buildDrillWorld(t, `
+world:
+  id: shell-supp-group
+  default_user: analyst
+  default_uid: 1000
+  default_gid: 1000
+files:
+  - path: /
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /etc
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /etc/passwd
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    content: |
+      root:x:0:0:root:/root:/bin/sh
+      analyst:x:1000:1000:SOC Analyst:/home/analyst:/bin/sh
+  - path: /etc/group
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    content: |
+      root:x:0:
+      analyst:x:1000:
+      adm:x:4:syslog,analyst
+  - path: /var
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /var/log
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /var/log/auth.log
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    content: |
+      Accepted password for telemetry_ops
+`)
+	meta := world.Meta()
+	sfs := vfs.NewSession(world, vfs.WithActor(meta.DefaultUID, meta.DefaultGID))
+	sess, err := NewSession(SessionConfig{FS: sfs, Meta: meta})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if _, err := sess.Exec(context.Background(), "[ -r /var/log/auth.log ] && echo READABLE", &stdout, &stderr); err != nil {
+		t.Fatalf("Exec: %v (stderr=%q)", err, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "READABLE" {
+		t.Fatalf("stdout = %q, want READABLE", stdout.String())
 	}
 }

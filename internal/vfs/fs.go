@@ -3,6 +3,7 @@ package vfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -68,6 +69,7 @@ type SessionFS struct {
 	deleted     map[string]bool
 	openPending map[*vfsFile]pendingHandle
 	processes   map[int]*ProcessEntry
+	sockets     []SocketSpec
 	nextID      uint64
 	diffBytes   int
 	actorUID    uint32
@@ -101,12 +103,18 @@ func NewSession(base *BaseWorld, opts ...SessionOption) *SessionFS {
 			HookOnKill: p.HookOnKill,
 		}
 	}
+	var socks []SocketSpec
+	if len(base.sockets) > 0 {
+		socks = make([]SocketSpec, len(base.sockets))
+		copy(socks, base.sockets)
+	}
 	s := &SessionFS{
 		base:        base,
 		overlay:     make(map[string]*Inode),
 		deleted:     make(map[string]bool),
 		openPending: make(map[*vfsFile]pendingHandle),
 		processes:   procs,
+		sockets:     socks,
 		nextID:      maxID + 1,
 		actorUID:    base.meta.DefaultUID,
 		actorGID:    base.meta.DefaultGID,
@@ -543,6 +551,198 @@ func (s *SessionFS) ListProcesses(ctx context.Context) ([]ProcessEntry, error) {
 	return out, nil
 }
 
+// ListSockets returns defensive copies of active virtual sockets in this session,
+// filtering out sockets bound to a PID (> 0) that is no longer in the live process table.
+func (s *SessionFS) ListSockets(ctx context.Context) ([]SocketSpec, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]SocketSpec, 0, len(s.sockets))
+	for _, sk := range s.sockets {
+		if sk.PID > 0 {
+			if _, alive := s.processes[sk.PID]; !alive {
+				continue
+			}
+		}
+		out = append(out, sk)
+	}
+	return out, nil
+}
+
+// EvaluateReport grades submitted incident report answers and live session containment state
+// against the scenario's declarative EvaluationSpec.
+func (s *SessionFS) EvaluateReport(ctx context.Context, answers map[string]string) (EvaluationResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return EvaluationResult{}, err
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	evalSpec := s.base.meta.Evaluation
+	checks := make([]EvaluationCheck, 0)
+	collateral := make([]string, 0)
+
+	if evalSpec == nil {
+		return EvaluationResult{
+			Passed:           true,
+			Score:            0,
+			MaxScore:         0,
+			Checks:           checks,
+			CollateralDamage: collateral,
+			Summary:          "No evaluation criteria configured for this scenario.",
+		}, nil
+	}
+
+	score := 0
+	maxScore := 0
+
+	for _, ioc := range evalSpec.IOCs {
+		maxScore++
+		var raw string
+		if answers != nil {
+			raw = answers[ioc.FieldID]
+		}
+		actual := strings.TrimSpace(raw)
+		matched := matchIOC(actual, ioc.Expected, ioc.MatchMode)
+		if matched {
+			score++
+		}
+		label := ioc.Label
+		if label == "" {
+			label = ioc.FieldID
+		}
+		detail := "Submitted response did not match expected indicator."
+		if matched {
+			detail = "Indicator verified."
+		} else if actual == "" {
+			detail = "No response provided."
+		}
+		checks = append(checks, EvaluationCheck{
+			ID:     ioc.FieldID,
+			Label:  label,
+			Passed: matched,
+			Detail: detail,
+		})
+	}
+
+	for _, pid := range evalSpec.RequiredKilledPIDs {
+		maxScore++
+		_, alive := s.processes[pid]
+		passed := !alive
+		if passed {
+			score++
+		}
+		detail := fmt.Sprintf("Process PID %d is still running.", pid)
+		if passed {
+			detail = fmt.Sprintf("Process PID %d has been terminated.", pid)
+		}
+		checks = append(checks, EvaluationCheck{
+			ID:     fmt.Sprintf("kill_pid_%d", pid),
+			Label:  fmt.Sprintf("Terminate rogue process PID %d", pid),
+			Passed: passed,
+			Detail: detail,
+		})
+	}
+
+	for _, pid := range evalSpec.ProtectedPIDs {
+		if _, alive := s.processes[pid]; !alive {
+			procDesc := fmt.Sprintf("PID %d", pid)
+			if bp, ok := s.base.processes[pid]; ok && bp.Command != "" {
+				procDesc = fmt.Sprintf("PID %d (%s)", pid, bp.Command)
+			}
+			msg := fmt.Sprintf("Protected process %s was terminated.", procDesc)
+			collateral = append(collateral, msg)
+			checks = append(checks, EvaluationCheck{
+				ID:     fmt.Sprintf("protected_pid_%d", pid),
+				Label:  fmt.Sprintf("Preserve protected process PID %d", pid),
+				Passed: false,
+				Detail: msg,
+			})
+		}
+	}
+
+	for _, reqPath := range evalSpec.RequiredRemovedPaths {
+		maxScore++
+		cleaned := cleanVirtualPath(reqPath)
+		err := s.lstatExistsLocked(cleaned)
+		passed := errors.Is(err, ErrNotExist)
+		if passed {
+			score++
+		}
+		detail := fmt.Sprintf("Artifact %s is still present.", cleaned)
+		if passed {
+			detail = fmt.Sprintf("Artifact %s has been removed.", cleaned)
+		}
+		checks = append(checks, EvaluationCheck{
+			ID:     fmt.Sprintf("remove_path_%s", cleaned),
+			Label:  fmt.Sprintf("Remove artifact %s", cleaned),
+			Passed: passed,
+			Detail: detail,
+		})
+	}
+
+	passed := score == maxScore && len(collateral) == 0
+	var summary string
+	switch {
+	case passed:
+		summary = fmt.Sprintf("Incident containment and report verified (%d/%d checks passed).", score, maxScore)
+	case len(collateral) > 0:
+		summary = fmt.Sprintf("Evaluation failed (%d/%d checks passed; %d collateral damage warning(s)).", score, maxScore, len(collateral))
+	default:
+		summary = fmt.Sprintf("Evaluation incomplete (%d/%d checks passed).", score, maxScore)
+	}
+
+	return EvaluationResult{
+		Passed:           passed,
+		Score:            score,
+		MaxScore:         maxScore,
+		Checks:           checks,
+		CollateralDamage: collateral,
+		Summary:          summary,
+	}, nil
+}
+
+func (s *SessionFS) lstatExistsLocked(p string) error {
+	resolved, n, err := s.resolveLocked(p, false)
+	if err != nil {
+		return err
+	}
+	_, err = s.materializeCopyLocked(resolved, n)
+	return err
+}
+
+func matchIOC(actual string, expected []string, matchMode string) bool {
+	mode := strings.ToLower(strings.TrimSpace(matchMode))
+	for _, candidate := range expected {
+		exp := strings.TrimSpace(candidate)
+		switch mode {
+		case "contains":
+			if exp == "" {
+				if actual == "" {
+					return true
+				}
+			} else if strings.Contains(actual, exp) {
+				return true
+			}
+		case "case_insensitive":
+			if strings.EqualFold(actual, exp) {
+				return true
+			}
+		default: // "", "exact"
+			if actual == exp {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Kill delivers a virtual signal to pid and triggers any configured hook_on_kill.
 func (s *SessionFS) Kill(ctx context.Context, pid int, signal int) error {
 	if err := ctx.Err(); err != nil {
@@ -876,16 +1076,70 @@ func (s *SessionFS) hasPermLocked(n *Inode, want fs.FileMode) bool {
 		return true
 	}
 	perm := n.Mode.Perm()
-	var shift uint
-	switch {
-	case s.actorUID == n.UID:
-		shift = 6
-	case s.actorGID == n.GID:
-		shift = 3
-	default:
-		shift = 0
+	if s.actorUID == n.UID {
+		return ((perm >> 6) & want) == want
 	}
-	return ((perm >> shift) & want) == want
+	grpOK := ((perm >> 3) & want) == want
+	othOK := (perm & want) == want
+	if s.actorGID == n.GID {
+		return grpOK
+	}
+	if grpOK == othOK {
+		return othOK
+	}
+	if s.actorInGroupLocked(n.GID) {
+		return grpOK
+	}
+	return othOK
+}
+
+func (s *SessionFS) actorInGroupLocked(gid uint32) bool {
+	var uname string
+	if pw := s.rawNodeLocked("/etc/passwd"); pw != nil && pw.Type == NodeFile {
+		for _, line := range strings.Split(string(pw.Content), "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 4 || parts[0] == "" {
+				continue
+			}
+			uid64, err := strconv.ParseUint(parts[2], 10, 32)
+			if err == nil && uint32(uid64) == s.actorUID {
+				uname = parts[0]
+				break
+			}
+		}
+	}
+	if uname == "" && s.actorUID == s.base.meta.DefaultUID {
+		uname = s.base.meta.DefaultUser
+	}
+	if uname == "" {
+		return false
+	}
+	if gr := s.rawNodeLocked("/etc/group"); gr != nil && gr.Type == NodeFile {
+		for _, line := range strings.Split(string(gr.Content), "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 4 {
+				continue
+			}
+			gid64, err := strconv.ParseUint(parts[2], 10, 32)
+			if err != nil || uint32(gid64) != gid {
+				continue
+			}
+			for _, member := range strings.Split(strings.TrimSpace(parts[3]), ",") {
+				if strings.TrimSpace(member) == uname {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func cloneInode(n *Inode) *Inode {

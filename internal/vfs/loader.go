@@ -13,23 +13,63 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// BaseWorld holds the immutable base filesystem, metadata, hooks, and initial processes
+// BaseWorld holds the immutable base filesystem, metadata, hooks, sockets, and initial processes
 // parsed from a declarative YAML world manifest.
 type BaseWorld struct {
 	meta      WorldMeta
 	nodes     map[string]*Inode
 	hooks     map[string]HookSpec
 	processes map[int]ProcessSpec
+	sockets   []SocketSpec
 }
 
 // Meta returns a defensive copy of the world's metadata and default environment.
 func (w *BaseWorld) Meta() WorldMeta {
-	m := w.meta
-	if w.meta.Env != nil {
-		m.Env = make(map[string]string, len(w.meta.Env))
-		for k, v := range w.meta.Env {
+	return cloneWorldMeta(w.meta)
+}
+
+func cloneWorldMeta(src WorldMeta) WorldMeta {
+	m := src
+	if src.Env != nil {
+		m.Env = make(map[string]string, len(src.Env))
+		for k, v := range src.Env {
 			m.Env[k] = v
 		}
+	}
+	if src.Hints != nil {
+		m.Hints = make([]HintSpec, len(src.Hints))
+		copy(m.Hints, src.Hints)
+	}
+	if src.ReportFields != nil {
+		m.ReportFields = make([]ReportFieldSpec, len(src.ReportFields))
+		copy(m.ReportFields, src.ReportFields)
+	}
+	if src.Evaluation != nil {
+		ev := *src.Evaluation
+		if src.Evaluation.IOCs != nil {
+			ev.IOCs = make([]IOCCheckSpec, len(src.Evaluation.IOCs))
+			for i, ioc := range src.Evaluation.IOCs {
+				iocCopy := ioc
+				if ioc.Expected != nil {
+					iocCopy.Expected = make([]string, len(ioc.Expected))
+					copy(iocCopy.Expected, ioc.Expected)
+				}
+				ev.IOCs[i] = iocCopy
+			}
+		}
+		if src.Evaluation.RequiredKilledPIDs != nil {
+			ev.RequiredKilledPIDs = make([]int, len(src.Evaluation.RequiredKilledPIDs))
+			copy(ev.RequiredKilledPIDs, src.Evaluation.RequiredKilledPIDs)
+		}
+		if src.Evaluation.ProtectedPIDs != nil {
+			ev.ProtectedPIDs = make([]int, len(src.Evaluation.ProtectedPIDs))
+			copy(ev.ProtectedPIDs, src.Evaluation.ProtectedPIDs)
+		}
+		if src.Evaluation.RequiredRemovedPaths != nil {
+			ev.RequiredRemovedPaths = make([]string, len(src.Evaluation.RequiredRemovedPaths))
+			copy(ev.RequiredRemovedPaths, src.Evaluation.RequiredRemovedPaths)
+		}
+		m.Evaluation = &ev
 	}
 	return m
 }
@@ -60,13 +100,7 @@ func BuildBaseWorld(m *WorldManifest) (*BaseWorld, error) {
 	if m == nil {
 		return nil, fmt.Errorf("%w: nil manifest", ErrInvalid)
 	}
-	meta := m.World
-	if m.World.Env != nil {
-		meta.Env = make(map[string]string, len(m.World.Env))
-		for k, v := range m.World.Env {
-			meta.Env[k] = v
-		}
-	}
+	meta := cloneWorldMeta(m.World)
 	if meta.Hostname == "" {
 		meta.Hostname = "localhost"
 	}
@@ -80,11 +114,18 @@ func BuildBaseWorld(m *WorldManifest) (*BaseWorld, error) {
 		meta.BootTime = time.Unix(0, 0).UTC()
 	}
 
+	var sockets []SocketSpec
+	if len(m.Sockets) > 0 {
+		sockets = make([]SocketSpec, len(m.Sockets))
+		copy(sockets, m.Sockets)
+	}
+
 	w := &BaseWorld{
 		meta:      meta,
 		nodes:     make(map[string]*Inode, len(m.Files)+1),
 		hooks:     make(map[string]HookSpec, len(m.Hooks)),
 		processes: make(map[int]ProcessSpec, len(m.Processes)),
+		sockets:   sockets,
 	}
 
 	for _, h := range m.Hooks {

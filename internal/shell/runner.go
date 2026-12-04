@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,41 @@ func (a vfsProcessAdapter) Kill(ctx context.Context, pid int, signal int) error 
 	return a.provider.Kill(ctx, pid, signal)
 }
 
+// socketProvider matches *vfs.SessionFS without requiring callers using mock
+// filesystems to implement socket tables unless needed.
+type socketProvider interface {
+	ListSockets(ctx context.Context) ([]vfs.SocketSpec, error)
+}
+
+type vfsSocketAdapter struct {
+	provider socketProvider
+}
+
+func (a vfsSocketAdapter) ListSockets(ctx context.Context) ([]coreutils.Socket, error) {
+	entries, err := a.provider.ListSockets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]coreutils.Socket, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, coreutils.Socket{
+			Proto:      e.Proto,
+			LocalAddr:  e.LocalAddr,
+			RemoteAddr: e.RemoteAddr,
+			State:      e.State,
+			PID:        e.PID,
+			Program:    e.Program,
+		})
+	}
+	return out, nil
+}
+
+var (
+	_ server.SessionRunner   = SessionRunner{}
+	_ server.SessionRunner   = (*ScenarioCatalogRunner)(nil)
+	_ server.ScenarioCatalog = (*ScenarioCatalogRunner)(nil)
+)
+
 // SessionRunner supplies a fresh isolated filesystem and identity for each
 // connection. The factory must return a new session on every invocation.
 //
@@ -99,11 +135,195 @@ func NewWorldSessionRunner(base *vfs.BaseWorld) SessionRunner {
 	}
 }
 
+// ScenarioCatalogRunner serves multiple immutable BaseWorld scenarios, tracking active
+// per-session filesystems so incident reports can be evaluated against live session state.
+type ScenarioCatalogRunner struct {
+	Echo           bool
+	CommandTimeout time.Duration
+	Now            func() time.Time
+
+	defaultWorldID string
+	ordered        []*vfs.BaseWorld
+	worldsByID     map[string]*vfs.BaseWorld
+
+	mu       sync.RWMutex
+	sessions map[string]*vfs.SessionFS
+}
+
+// NewScenarioCatalog constructs a multi-scenario runner implementing both
+// server.SessionRunner (defaulting to the first supplied world) and server.ScenarioCatalog.
+func NewScenarioCatalog(worlds []*vfs.BaseWorld) (*ScenarioCatalogRunner, error) {
+	if len(worlds) == 0 {
+		return nil, errors.New("shell: scenario catalog requires at least one world")
+	}
+	worldsByID := make(map[string]*vfs.BaseWorld, len(worlds))
+	ordered := make([]*vfs.BaseWorld, 0, len(worlds))
+	for _, w := range worlds {
+		if w == nil {
+			return nil, errors.New("shell: nil world in scenario catalog")
+		}
+		meta := w.Meta()
+		if strings.TrimSpace(meta.ID) == "" {
+			return nil, errors.New("shell: world missing scenario id")
+		}
+		if _, exists := worldsByID[meta.ID]; exists {
+			return nil, fmt.Errorf("shell: duplicate scenario id %q", meta.ID)
+		}
+		worldsByID[meta.ID] = w
+		ordered = append(ordered, w)
+	}
+
+	sort.Slice(ordered, func(i, j int) bool {
+		mi, mj := ordered[i].Meta(), ordered[j].Meta()
+		if mi.Act != mj.Act {
+			return mi.Act < mj.Act
+		}
+		return mi.ID < mj.ID
+	})
+
+	return &ScenarioCatalogRunner{
+		Echo:           true,
+		defaultWorldID: worlds[0].Meta().ID,
+		ordered:        ordered,
+		worldsByID:     worldsByID,
+		sessions:       make(map[string]*vfs.SessionFS),
+	}, nil
+}
+
+// ListScenarios returns scenario metadata ordered by Act then ID without exposing Evaluation answers.
+func (c *ScenarioCatalogRunner) ListScenarios() []server.ScenarioInfo {
+	if c == nil {
+		return []server.ScenarioInfo{}
+	}
+	out := make([]server.ScenarioInfo, 0, len(c.ordered))
+	for _, w := range c.ordered {
+		meta := w.Meta()
+		hints := make([]server.ScenarioHint, 0, len(meta.Hints))
+		for _, h := range meta.Hints {
+			hints = append(hints, server.ScenarioHint{
+				Level: h.Level,
+				Title: h.Title,
+				Body:  h.Body,
+			})
+		}
+		sort.SliceStable(hints, func(i, j int) bool {
+			return hints[i].Level < hints[j].Level
+		})
+
+		fields := make([]server.ScenarioReportField, 0, len(meta.ReportFields))
+		for _, rf := range meta.ReportFields {
+			fields = append(fields, server.ScenarioReportField{
+				ID:          rf.ID,
+				Label:       rf.Label,
+				Placeholder: rf.Placeholder,
+				Kind:        rf.Kind,
+			})
+		}
+
+		out = append(out, server.ScenarioInfo{
+			ID:               meta.ID,
+			Title:            meta.Title,
+			Difficulty:       meta.Difficulty,
+			Category:         meta.Category,
+			EstimatedMinutes: meta.EstimatedMinutes,
+			Brief:            meta.Brief,
+			Hints:            hints,
+			ReportFields:     fields,
+		})
+	}
+	return out
+}
+
+// Run implements server.SessionRunner by launching an interactive session in the first world.
+func (c *ScenarioCatalogRunner) Run(ctx context.Context, sessionID string, in io.Reader, out io.Writer, resizeCh <-chan server.PtySize) error {
+	if c == nil {
+		return errors.New("shell: nil scenario catalog")
+	}
+	return c.RunScenario(ctx, c.defaultWorldID, sessionID, in, out, resizeCh)
+}
+
+// RunScenario creates an isolated SessionFS for scenarioID, registers sessionID for active
+// evaluation while running, and drives the interactive shell until disconnect or exit.
+func (c *ScenarioCatalogRunner) RunScenario(ctx context.Context, scenarioID, sessionID string, in io.Reader, out io.Writer, resizeCh <-chan server.PtySize) error {
+	if c == nil {
+		return errors.New("shell: nil scenario catalog")
+	}
+	base, ok := c.worldsByID[scenarioID]
+	if !ok {
+		return fmt.Errorf("shell: unknown scenario %q: %w", scenarioID, vfs.ErrNotExist)
+	}
+	meta := base.Meta()
+	opts := []vfs.SessionOption{vfs.WithActor(meta.DefaultUID, meta.DefaultGID)}
+	if c.Now != nil {
+		opts = append(opts, vfs.WithClock(c.Now))
+	}
+	sfs := vfs.NewSession(base, opts...)
+
+	c.mu.Lock()
+	c.sessions[sessionID] = sfs
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.sessions[sessionID] == sfs {
+			delete(c.sessions, sessionID)
+		}
+		c.mu.Unlock()
+	}()
+
+	return runSessionStream(ctx, sfs, meta, c.Echo, c.CommandTimeout, c.Now, in, out, resizeCh)
+}
+
+// EvaluateSession grades submitted answers and containment actions against the active SessionFS for sessionID.
+func (c *ScenarioCatalogRunner) EvaluateSession(ctx context.Context, sessionID string, answers map[string]string) (server.EvaluationResult, error) {
+	if c == nil {
+		return server.EvaluationResult{}, errors.New("shell: nil scenario catalog")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return server.EvaluationResult{}, err
+		}
+	}
+	c.mu.RLock()
+	sfs, ok := c.sessions[sessionID]
+	c.mu.RUnlock()
+	if !ok || sfs == nil {
+		return server.EvaluationResult{}, fmt.Errorf("shell: session %q not found: %w", sessionID, vfs.ErrNotExist)
+	}
+	res, err := sfs.EvaluateReport(ctx, answers)
+	if err != nil {
+		return server.EvaluationResult{}, err
+	}
+	return toServerEvaluationResult(res), nil
+}
+
+func toServerEvaluationResult(res vfs.EvaluationResult) server.EvaluationResult {
+	checks := make([]server.EvaluationCheck, len(res.Checks))
+	for i, ch := range res.Checks {
+		checks[i] = server.EvaluationCheck{
+			ID:     ch.ID,
+			Label:  ch.Label,
+			Passed: ch.Passed,
+			Detail: ch.Detail,
+		}
+	}
+	collateral := make([]string, len(res.CollateralDamage))
+	copy(collateral, res.CollateralDamage)
+	return server.EvaluationResult{
+		Passed:           res.Passed,
+		Score:            res.Score,
+		MaxScore:         res.MaxScore,
+		Checks:           checks,
+		CollateralDamage: collateral,
+		Summary:          res.Summary,
+	}
+}
+
 // Session holds persistent per-connection shell state (interpreter variables,
 // working directory, command history, identity, and VFS).
 type Session struct {
 	fsys    vfs.FileSystem
 	procs   coreutils.ProcessManager
+	sockets coreutils.SocketLister
 	meta    vfs.WorldMeta
 	timeout time.Duration
 	now     func() time.Time
@@ -119,6 +339,7 @@ type Session struct {
 type SessionConfig struct {
 	FS             vfs.FileSystem
 	Procs          coreutils.ProcessManager
+	Sockets        coreutils.SocketLister
 	Meta           vfs.WorldMeta
 	CommandTimeout time.Duration
 	Now            func() time.Time
@@ -164,9 +385,17 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		}
 	}
 
+	sockets := cfg.Sockets
+	if sockets == nil {
+		if sp, ok := cfg.FS.(socketProvider); ok {
+			sockets = vfsSocketAdapter{provider: sp}
+		}
+	}
+
 	s := &Session{
 		fsys:      cfg.FS,
 		procs:     procs,
+		sockets:   sockets,
 		meta:      meta,
 		timeout:   timeout,
 		now:       nowFn,
@@ -325,12 +554,15 @@ func (sr SessionRunner) Run(ctx context.Context, sessionID string, in io.Reader,
 	if fsys == nil {
 		return errors.New("shell: filesystem factory returned nil")
 	}
+	return runSessionStream(ctx, fsys, sr.Meta, sr.Echo, sr.CommandTimeout, sr.Now, in, out, resizeCh)
+}
 
+func runSessionStream(ctx context.Context, fsys vfs.FileSystem, meta vfs.WorldMeta, echo bool, commandTimeout time.Duration, now func() time.Time, in io.Reader, out io.Writer, resizeCh <-chan server.PtySize) error {
 	sess, err := NewSession(SessionConfig{
 		FS:             fsys,
-		Meta:           sr.Meta,
-		CommandTimeout: sr.CommandTimeout,
-		Now:            sr.Now,
+		Meta:           meta,
+		CommandTimeout: commandTimeout,
+		Now:            now,
 	})
 	if err != nil {
 		return err
@@ -356,7 +588,7 @@ func (sr SessionRunner) Run(ctx context.Context, sessionID string, in io.Reader,
 	}
 
 	safeOut := &syncWriter{w: out}
-	banner := strings.TrimRight(sr.Meta.MOTD, "\r\n")
+	banner := strings.TrimRight(meta.MOTD, "\r\n")
 	if banner == "" {
 		banner = "Echoes of the Drowned — terminal link established"
 	}
@@ -377,7 +609,7 @@ func (sr SessionRunner) Run(ctx context.Context, sessionID string, in io.Reader,
 	inReader := pr
 
 	var echoOut io.Writer
-	if sr.Echo {
+	if echo {
 		echoOut = safeOut
 	}
 	reader := newTerminalLineReader(inReader, echoOut)
@@ -504,6 +736,7 @@ func (s *Session) execMiddleware(_ interp.ExecHandlerFunc) interp.ExecHandlerFun
 		ec := &coreutils.ExecContext{
 			FS:       s.fsys,
 			Procs:    s.procs,
+			Sockets:  s.sockets,
 			Stdin:    hc.Stdin,
 			Stdout:   hc.Stdout,
 			Stderr:   hc.Stderr,
@@ -536,7 +769,7 @@ func (s *Session) runSafeType(ctx context.Context, hc interp.HandlerContext, nam
 		return nil
 	}
 	code := 0
-	probe := &coreutils.ExecContext{FS: s.fsys, Stdout: io.Discard, Stderr: io.Discard}
+	probe := &coreutils.ExecContext{FS: s.fsys, Procs: s.procs, Sockets: s.sockets, Stdout: io.Discard, Stderr: io.Discard}
 	for _, name := range names {
 		if isShellKeywordOrBuiltin(name) {
 			_, _ = fmt.Fprintf(hc.Stdout, "%s is a shell builtin\n", name)
@@ -635,19 +868,88 @@ func (s *Session) accessHandler(c context.Context, p string, mode interp.AccessM
 		want |= 01
 	}
 	perm := inode.Mode.Perm()
-	var shift uint
-	switch {
-	case s.meta.DefaultUID == inode.UID:
-		shift = 6
-	case s.meta.DefaultGID == inode.GID:
-		shift = 3
-	default:
-		shift = 0
+	var allowed bool
+	if s.meta.DefaultUID == inode.UID {
+		allowed = ((perm >> 6) & want) == want
+	} else {
+		grpOK := ((perm >> 3) & want) == want
+		othOK := (perm & want) == want
+		switch {
+		case s.meta.DefaultGID == inode.GID:
+			allowed = grpOK
+		case grpOK == othOK:
+			allowed = othOK
+		case s.actorInGroup(c, inode.GID):
+			allowed = grpOK
+		default:
+			allowed = othOK
+		}
 	}
-	if ((perm >> shift) & want) != want {
+	if !allowed {
 		return &fs.PathError{Op: "access", Path: p, Err: vfs.ErrPermission}
 	}
 	return nil
+}
+
+func (s *Session) actorInGroup(c context.Context, gid uint32) bool {
+	readFile := func(vpath string) string {
+		rc, err := s.fsys.Open(c, vpath, 0, 0)
+		if err != nil {
+			return ""
+		}
+		defer rc.Close()
+		b, err := io.ReadAll(rc)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	var uname string
+	if pw := readFile("/etc/passwd"); pw != "" {
+		for _, line := range strings.Split(pw, "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 4 || parts[0] == "" {
+				continue
+			}
+			uid64, err := strconv.ParseUint(parts[2], 10, 32)
+			if err == nil && uint32(uid64) == s.meta.DefaultUID {
+				uname = parts[0]
+				break
+			}
+		}
+	}
+	if uname == "" {
+		uname = s.meta.DefaultUser
+	}
+	if uname == "" {
+		return false
+	}
+	if gr := readFile("/etc/group"); gr != "" {
+		for _, line := range strings.Split(gr, "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			parts := strings.Split(line, ":")
+			if len(parts) < 4 {
+				continue
+			}
+			gid64, err := strconv.ParseUint(parts[2], 10, 32)
+			if err != nil || uint32(gid64) != gid {
+				continue
+			}
+			for _, member := range strings.Split(strings.TrimSpace(parts[3]), ",") {
+				if strings.TrimSpace(member) == uname {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *Session) procSubstHandler(_ context.Context, _ syntax.ProcOperator) (*interp.ProcSubstFile, error) {

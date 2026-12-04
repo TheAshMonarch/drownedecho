@@ -1134,3 +1134,452 @@ func TestConcurrentSessionsAndHandleSafety(t *testing.T) {
 		t.Fatalf("expected /proc/412/cmdline alive in fresh session: %v", err)
 	}
 }
+
+func TestListSocketsAndProcessLifecycle(t *testing.T) {
+	yamlFixture := `
+world:
+  id: socket-drill
+  default_uid: 0
+  default_gid: 0
+processes:
+  - pid: 118
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    command: "/usr/sbin/sshd -D"
+    protected: true
+  - pid: 247
+    ppid: 1
+    uid: 1001
+    user: sonar_svc
+    tty: "?"
+    state: Sl
+    command: "/opt/telemetry/sonar-daemon"
+    protected: false
+  - pid: 412
+    ppid: 1
+    uid: 1001
+    user: sonar_svc
+    tty: "?"
+    state: R
+    command: "/tmp/.cache/abyssal-exfil"
+    protected: false
+sockets:
+  - proto: tcp
+    local_addr: "0.0.0.0:22"
+    remote_addr: "0.0.0.0:0"
+    state: LISTEN
+    pid: 118
+    program: sshd
+  - proto: tcp
+    local_addr: "10.44.0.12:8443"
+    remote_addr: "0.0.0.0:0"
+    state: LISTEN
+    pid: 247
+    program: sonar-daemon
+  - proto: tcp
+    local_addr: "10.44.0.12:51944"
+    remote_addr: "198.51.100.44:9001"
+    state: ESTAB
+    pid: 412
+    program: abyssal-exfil
+  - proto: tcp
+    local_addr: "10.44.0.12:40112"
+    remote_addr: "10.44.0.25:443"
+    state: TIME-WAIT
+    pid: 0
+  - proto: udp
+    local_addr: "127.0.0.1:5353"
+    remote_addr: "0.0.0.0:0"
+    state: UNCONN
+    pid: 9999
+    program: dead-mdns
+`
+	w, err := vfs.LoadWorldYAML([]byte(yamlFixture))
+	if err != nil {
+		t.Fatalf("LoadWorldYAML: %v", err)
+	}
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		killPIDs  []int
+		wantAddrs []string
+	}{
+		{
+			name:      "initial sockets exclude non-existent PID 9999 and keep PID 0",
+			killPIDs:  nil,
+			wantAddrs: []string{"0.0.0.0:22", "10.44.0.12:8443", "10.44.0.12:51944", "10.44.0.12:40112"},
+		},
+		{
+			name:      "killing rogue PID 412 removes its socket",
+			killPIDs:  []int{412},
+			wantAddrs: []string{"0.0.0.0:22", "10.44.0.12:8443", "10.44.0.12:40112"},
+		},
+		{
+			name:      "killing both 247 and 412 leaves sshd and PID 0 sockets",
+			killPIDs:  []int{247, 412},
+			wantAddrs: []string{"0.0.0.0:22", "10.44.0.12:40112"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := vfs.NewSession(w)
+			for _, pid := range tc.killPIDs {
+				if err := s.Kill(ctx, pid, 15); err != nil {
+					t.Fatalf("Kill(%d): %v", pid, err)
+				}
+			}
+			socks, err := s.ListSockets(ctx)
+			if err != nil {
+				t.Fatalf("ListSockets: %v", err)
+			}
+			got := make([]string, 0, len(socks))
+			for _, sk := range socks {
+				got = append(got, sk.LocalAddr)
+			}
+			if strings.Join(got, ",") != strings.Join(tc.wantAddrs, ",") {
+				t.Fatalf("ListSockets addrs = %v, want %v", got, tc.wantAddrs)
+			}
+
+			// Mutating returned slice must not affect subsequent ListSockets calls or sibling sessions.
+			if len(socks) > 0 {
+				socks[0].LocalAddr = "MUTATED"
+				socks[0].Program = "MUTATED"
+			}
+			socksAgain, err := s.ListSockets(ctx)
+			if err != nil {
+				t.Fatalf("ListSockets second call: %v", err)
+			}
+			if len(socksAgain) > 0 && socksAgain[0].LocalAddr == "MUTATED" {
+				t.Fatal("ListSockets exposed mutable internal slice")
+			}
+		})
+	}
+
+	t.Run("canceled context returns error", func(t *testing.T) {
+		s := vfs.NewSession(w)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := s.ListSockets(cctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ListSockets(canceled) = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestEvaluateReport(t *testing.T) {
+	yamlFixture := `
+world:
+  id: drill-eval
+  title: "Drill: Abyssal Exfil Containment"
+  act: 1
+  default_uid: 0
+  default_gid: 0
+  hints:
+    - level: 1
+      title: "Check network sockets"
+      body: "Run ss -tunap"
+  report_fields:
+    - id: c2_ip
+      label: "Attacker C2 Address"
+    - id: malware_bin
+      label: "Malware Binary"
+    - id: token
+      label: "Override Token"
+  evaluation:
+    iocs:
+      - field_id: c2_ip
+        label: "Attacker C2 Address"
+        expected: ["198.51.100.44", "198.51.100.44:9001"]
+      - field_id: malware_bin
+        label: "Malware Binary"
+        expected: ["abyssal-exfil"]
+        match_mode: contains
+      - field_id: token
+        label: "Override Token"
+        expected: ["ECH0-7749-DROWNED"]
+        match_mode: case_insensitive
+    required_killed_pids: [412]
+    protected_pids: [1, 247]
+    required_removed_paths:
+      - /tmp/.cache/abyssal-exfil
+      - /etc/cron.d/persist_link
+processes:
+  - pid: 1
+    ppid: 0
+    uid: 0
+    user: root
+    command: "/sbin/init"
+    protected: true
+  - pid: 247
+    ppid: 1
+    uid: 1001
+    user: sonar_svc
+    command: "/opt/telemetry/sonar-daemon"
+    protected: false
+  - pid: 412
+    ppid: 1
+    uid: 1001
+    user: sonar_svc
+    command: "/tmp/.cache/abyssal-exfil"
+    protected: false
+files:
+  - path: /tmp/.cache/abyssal-exfil
+    type: file
+    mode: "0755"
+    content: "payload"
+  - path: /etc/cron.d
+    type: dir
+    mode: "0755"
+  - path: /etc/cron.d/persist_link
+    type: symlink
+    target: /tmp/.cache/abyssal-exfil
+`
+	w, err := vfs.LoadWorldYAML([]byte(yamlFixture))
+	if err != nil {
+		t.Fatalf("LoadWorldYAML: %v", err)
+	}
+	ctx := context.Background()
+
+	// Verify Meta() defensive copies for Hints, ReportFields, and Evaluation.
+	metaMut := w.Meta()
+	metaMut.Hints[0].Title = "CORRUPTED"
+	metaMut.ReportFields[0].Label = "CORRUPTED"
+	metaMut.Evaluation.IOCs[0].Expected[0] = "0.0.0.0"
+	metaMut.Evaluation.RequiredKilledPIDs[0] = 999
+	if w.Meta().Evaluation.IOCs[0].Expected[0] != "198.51.100.44" || w.Meta().Hints[0].Title == "CORRUPTED" {
+		t.Fatal("BaseWorld.Meta() leaked mutable slice/pointer into immutable BaseWorld")
+	}
+
+	validAnswers := map[string]string{
+		"c2_ip":       "  198.51.100.44:9001 ",
+		"malware_bin": "/tmp/.cache/abyssal-exfil --drain",
+		"token":       "  ech0-7749-drowned\n",
+	}
+
+	cases := []struct {
+		name           string
+		setup          func(t *testing.T, s *vfs.SessionFS)
+		answers        map[string]string
+		wantPassed     bool
+		wantScore      int
+		wantMaxScore   int
+		wantCollateral int
+		wantCheckFail  string
+	}{
+		{
+			name: "full pass with exact, contains, case_insensitive trimmed IOCs and full containment",
+			setup: func(t *testing.T, s *vfs.SessionFS) {
+				if err := s.Kill(ctx, 412, 15); err != nil {
+					t.Fatalf("Kill(412): %v", err)
+				}
+				if err := s.Remove(ctx, "/tmp/.cache/abyssal-exfil"); err != nil {
+					t.Fatalf("Remove binary: %v", err)
+				}
+				if err := s.Remove(ctx, "/etc/cron.d/persist_link"); err != nil {
+					t.Fatalf("Remove symlink: %v", err)
+				}
+			},
+			answers:        validAnswers,
+			wantPassed:     true,
+			wantScore:      6,
+			wantMaxScore:   6,
+			wantCollateral: 0,
+		},
+		{
+			name: "wrong IOC fails evaluation without leaking expected secret",
+			setup: func(t *testing.T, s *vfs.SessionFS) {
+				_ = s.Kill(ctx, 412, 15)
+				_ = s.Remove(ctx, "/tmp/.cache/abyssal-exfil")
+				_ = s.Remove(ctx, "/etc/cron.d/persist_link")
+			},
+			answers: map[string]string{
+				"c2_ip":       "10.0.0.1",
+				"malware_bin": "/tmp/.cache/abyssal-exfil",
+				"token":       "",
+			},
+			wantPassed:     false,
+			wantScore:      4,
+			wantMaxScore:   6,
+			wantCollateral: 0,
+			wantCheckFail:  "c2_ip",
+		},
+		{
+			name: "dangling symlink still fails Lstat removal check and live rogue PID fails kill check",
+			setup: func(t *testing.T, s *vfs.SessionFS) {
+				// Remove target binary only; leave symlink /etc/cron.d/persist_link dangling and PID 412 alive.
+				if err := s.Remove(ctx, "/tmp/.cache/abyssal-exfil"); err != nil {
+					t.Fatalf("Remove binary: %v", err)
+				}
+			},
+			answers:        validAnswers,
+			wantPassed:     false,
+			wantScore:      4,
+			wantMaxScore:   6,
+			wantCollateral: 0,
+			wantCheckFail:  "remove_path_/etc/cron.d/persist_link",
+		},
+		{
+			name: "collateral damage on protected PID fails evaluation even with max positive score",
+			setup: func(t *testing.T, s *vfs.SessionFS) {
+				if err := s.Kill(ctx, 412, 15); err != nil {
+					t.Fatalf("Kill(412): %v", err)
+				}
+				// Carelessly terminate critical service PID 247.
+				if err := s.Kill(ctx, 247, 15); err != nil {
+					t.Fatalf("Kill(247): %v", err)
+				}
+				_ = s.Remove(ctx, "/tmp/.cache/abyssal-exfil")
+				_ = s.Remove(ctx, "/etc/cron.d/persist_link")
+			},
+			answers:        validAnswers,
+			wantPassed:     false,
+			wantScore:      6,
+			wantMaxScore:   6,
+			wantCollateral: 1,
+			wantCheckFail:  "protected_pid_247",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := vfs.NewSession(w)
+			if tc.setup != nil {
+				tc.setup(t, s)
+			}
+			res, err := s.EvaluateReport(ctx, tc.answers)
+			if err != nil {
+				t.Fatalf("EvaluateReport: %v", err)
+			}
+			if res.Passed != tc.wantPassed {
+				t.Fatalf("Passed = %v, want %v (summary=%q)", res.Passed, tc.wantPassed, res.Summary)
+			}
+			if res.Score != tc.wantScore || res.MaxScore != tc.wantMaxScore {
+				t.Fatalf("Score = %d/%d, want %d/%d", res.Score, res.MaxScore, tc.wantScore, tc.wantMaxScore)
+			}
+			if len(res.CollateralDamage) != tc.wantCollateral {
+				t.Fatalf("CollateralDamage = %v, want len %d", res.CollateralDamage, tc.wantCollateral)
+			}
+			if strings.TrimSpace(res.Summary) == "" {
+				t.Fatal("expected non-empty human-readable Summary")
+			}
+			for _, ch := range res.Checks {
+				if strings.Contains(ch.Detail, "ECH0-7749-DROWNED") || strings.Contains(ch.Detail, "198.51.100.44") {
+					t.Fatalf("check detail leaked expected IOC secret: %+v", ch)
+				}
+			}
+			if tc.wantCheckFail != "" {
+				foundFailed := false
+				for _, ch := range res.Checks {
+					if ch.ID == tc.wantCheckFail && !ch.Passed {
+						foundFailed = true
+						break
+					}
+				}
+				if !foundFailed {
+					t.Fatalf("expected failed check %q in %+v", tc.wantCheckFail, res.Checks)
+				}
+			}
+		})
+	}
+
+	t.Run("world without evaluation spec passes cleanly", func(t *testing.T) {
+		noEvalWorld, err := vfs.LoadWorldYAML([]byte("world:\n  id: no-eval\n"))
+		if err != nil {
+			t.Fatalf("LoadWorldYAML: %v", err)
+		}
+		s := vfs.NewSession(noEvalWorld)
+		res, err := s.EvaluateReport(ctx, nil)
+		if err != nil {
+			t.Fatalf("EvaluateReport: %v", err)
+		}
+		if !res.Passed || res.Score != 0 || res.MaxScore != 0 || len(res.CollateralDamage) != 0 {
+			t.Fatalf("unexpected empty evaluation result: %+v", res)
+		}
+	})
+
+	t.Run("canceled context returns error", func(t *testing.T) {
+		s := vfs.NewSession(w)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := s.EvaluateReport(cctx, validAnswers); !errors.Is(err, context.Canceled) {
+			t.Fatalf("EvaluateReport(canceled) = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestSupplementaryGroupPermissions(t *testing.T) {
+	w, err := vfs.LoadWorldYAML([]byte(`
+world:
+  id: supp-groups
+  default_user: analyst
+  default_uid: 1000
+  default_gid: 1000
+files:
+  - path: /
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /etc
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /etc/passwd
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    content: |
+      root:x:0:0:root:/root:/bin/sh
+      analyst:x:1000:1000:SOC Analyst:/home/analyst:/bin/sh
+      outsider:x:1005:1005:Outsider:/home/outsider:/bin/sh
+  - path: /etc/group
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    content: |
+      root:x:0:
+      analyst:x:1000:
+      adm:x:4:syslog,analyst
+  - path: /var
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /var/log
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+  - path: /var/log/auth.log
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    content: |
+      Accepted password for telemetry_ops from 203.0.113.77
+`))
+	if err != nil {
+		t.Fatalf("LoadWorldYAML: %v", err)
+	}
+	ctx := context.Background()
+
+	// Actor uid=1000, gid=1000 is a supplementary member of adm (gid=4) -> read succeeds.
+	analystSession := vfs.NewSession(w, vfs.WithActor(1000, 1000))
+	got := readAllFile(t, ctx, analystSession, "/var/log/auth.log")
+	if !strings.Contains(got, "203.0.113.77") {
+		t.Fatalf("expected auth.log content, got %q", got)
+	}
+
+	// Actor uid=1005, gid=1005 is NOT a member of adm (gid=4) -> ErrPermission.
+	outsiderSession := vfs.NewSession(w, vfs.WithActor(1005, 1005))
+	if _, err := outsiderSession.Open(ctx, "/var/log/auth.log", os.O_RDONLY, 0); !errors.Is(err, vfs.ErrPermission) {
+		t.Fatalf("outsider Open(/var/log/auth.log) = %v, want vfs.ErrPermission", err)
+	}
+}
