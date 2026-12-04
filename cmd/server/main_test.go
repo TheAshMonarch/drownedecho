@@ -19,13 +19,13 @@ func TestBuildServerMuxErrorHandling(t *testing.T) {
 	worldPath := filepath.Join("..", "..", "worlds", "act1.yaml")
 	webDir := filepath.Join("..", "..", "web")
 
-	if _, _, err := buildServerMux("/nonexistent/world.yaml", webDir, server.Config{}); err == nil {
+	if _, _, err := buildServerMux("/nonexistent/world.yaml", "", webDir, server.Config{}); err == nil {
 		t.Fatal("expected error for missing world manifest")
 	}
-	if _, _, err := buildServerMux(worldPath, "/nonexistent/web", server.Config{}); err == nil {
+	if _, _, err := buildServerMux(worldPath, "", "/nonexistent/web", server.Config{}); err == nil {
 		t.Fatal("expected error for missing web directory")
 	}
-	if _, _, err := buildServerMux(worldPath, worldPath, server.Config{}); err == nil {
+	if _, _, err := buildServerMux(worldPath, "", worldPath, server.Config{}); err == nil {
 		t.Fatal("expected error when web path is a file instead of directory")
 	}
 }
@@ -34,7 +34,7 @@ func TestEndToEndWebAndAct1WebSocketPlaythrough(t *testing.T) {
 	worldPath := filepath.Join("..", "..", "worlds", "act1.yaml")
 	webDir := filepath.Join("..", "..", "web")
 
-	mux, terminal, err := buildServerMux(worldPath, webDir, server.Config{
+	mux, terminal, err := buildServerMux(worldPath, "", webDir, server.Config{
 		InputRate:  4096,
 		InputBurst: 8192,
 	})
@@ -158,7 +158,7 @@ func TestEndToEndWebSocketRateLimitAndShutdown(t *testing.T) {
 	worldPath := filepath.Join("..", "..", "worlds", "act1.yaml")
 	webDir := filepath.Join("..", "..", "web")
 
-	mux, terminal, err := buildServerMux(worldPath, webDir, server.Config{
+	mux, terminal, err := buildServerMux(worldPath, "", webDir, server.Config{
 		InputRate:  10,
 		InputBurst: 8,
 	})

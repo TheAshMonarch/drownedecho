@@ -99,6 +99,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := "session-" + uintString(h.nextID.Add(1))
+	if err := write(ServerFrame{Type: "session", Data: sessionID}); err != nil {
+		return
+	}
+	scenarioID := r.URL.Query().Get("scenario")
+	catalog, hasCatalog := h.runner.(ScenarioCatalog)
 	runDone := make(chan error, 1)
 	var closeOnce sync.Once
 	finishSession := func(runErr error) {
@@ -112,7 +117,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	go func() {
-		err := h.runner.Run(ctx, sessionID, inR, frameWriter{ctx: ctx, write: write}, resizeCh)
+		var err error
+		if hasCatalog && scenarioID != "" {
+			err = catalog.RunScenario(ctx, scenarioID, sessionID, inR, frameWriter{ctx: ctx, write: write}, resizeCh)
+		} else {
+			err = h.runner.Run(ctx, sessionID, inR, frameWriter{ctx: ctx, write: write}, resizeCh)
+		}
 		finishSession(err)
 		runDone <- err
 	}()
@@ -166,6 +176,47 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		finishSession(err)
 	case <-time.After(2 * time.Second):
 	}
+}
+
+func (h *Handler) HandleScenarios(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	catalog, ok := h.runner.(ScenarioCatalog)
+	if !ok {
+		http.Error(w, "scenario catalog unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(catalog.ListScenarios())
+}
+
+func (h *Handler) HandleEvaluate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	catalog, ok := h.runner.(ScenarioCatalog)
+	if !ok {
+		http.Error(w, "scenario catalog unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		SessionID string            `json:"sessionId"`
+		Answers   map[string]string `json:"answers"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	result, err := catalog.EvaluateSession(r.Context(), req.SessionID, req.Answers)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
 }
 
 type frameWriter struct {
