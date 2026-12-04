@@ -27,6 +27,47 @@ world:
     USER: analyst
     SHELL: /bin/sh
     TERM: xterm-256color
+  hints:
+    - level: 1
+      title: Filter the log
+      body: "Use `grep` to narrow `/var/log/auth.log` to sshd events or the source address 203.0.113.77."
+    - level: 2
+      title: Extract useful fields
+      body: "Look at the fields in each sshd line: `cut` can isolate the timestamp or the `from` address after you filter the log."
+    - level: 3
+      title: Count and correlate
+      body: "Count repeated sources with `grep 'Failed password' /var/log/auth.log | cut -d' ' -f… | sort | uniq -c`; then compare the burst with the Accepted password event."
+  report_fields:
+    - id: attacker_ip
+      label: Attacker IP address
+      placeholder: "e.g. 203.0.113.10"
+    - id: compromised_user
+      label: Compromised account
+      placeholder: "e.g. svc_account"
+    - id: compromise_time
+      label: Successful login time (UTC)
+      placeholder: "e.g. 2099-11-15T01:23:45Z or 01:23:45"
+  evaluation:
+    iocs:
+      - field_id: attacker_ip
+        label: Attacker IP address
+        expected: ["203.0.113.77"]
+      - field_id: compromised_user
+        label: Compromised account
+        expected: ["telemetry_ops"]
+      - field_id: compromise_time
+        label: Successful login time
+        match_mode: case_insensitive
+        expected:
+          - "04:18:33"
+          - "04:18:33Z"
+          - "04:18:33 UTC"
+          - "2099-11-15T04:18:33Z"
+          - "2099-11-15 04:18:33"
+          - "2099-11-15 04:18:33Z"
+          - "2099-11-15 04:18:33 UTC"
+    required_killed_pids: []
+    protected_pids: [1, 96, 118, 501]
 
 processes:
   - pid: 1
@@ -88,37 +129,6 @@ sockets:
     state: ESTABLISHED
     local_addr: "10.44.0.22:41128"
     remote_addr: "10.44.0.30:8443"
-
-hints:
-  - level: 1
-    title: Filter the log
-    body: "Use `grep` to narrow `/var/log/auth.log` to sshd events or the source address 203.0.113.77."
-  - level: 2
-    title: Extract useful fields
-    body: "Look at the fields in each sshd line: `cut` can isolate the timestamp or the `from` address after you filter the log."
-  - level: 3
-    title: Count and correlate
-    body: "Count repeated sources with `grep 'Failed password' /var/log/auth.log | cut -d' ' -f… | sort | uniq -c`; then compare the burst with the Accepted password event."
-report_fields:
-  - id: attacker_ip
-    label: Attacker IP address
-  - id: compromised_user
-    label: Compromised account
-  - id: compromise_time
-    label: Successful login time (UTC)
-evaluation:
-  iocs:
-    - field_id: attacker_ip
-      label: Attacker IP address
-      expected: ["203.0.113.77"]
-    - field_id: compromised_user
-      label: Compromised account
-      expected: ["telemetry_ops"]
-    - field_id: compromise_time
-      label: Successful login time
-      expected: ["04:18:33", "2099-11-15T04:18:33Z"]
-  required_killed_pids: []
-  protected_pids: [1, 96, 118, 501]
 
 files:
   - path: /

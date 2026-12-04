@@ -1,71 +1,356 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
+
   const status = (name, state) => {
     document.body.classList.remove('connected', 'disconnected');
-    if (name) document.body.classList.add(name);
+    if (name) {
+      document.body.classList.add(name);
+    }
     $('#status-label').textContent = state;
     $('#session-state').textContent = state;
   };
+
   const container = $('#terminal');
   if (typeof Terminal === 'undefined' || !container) {
     status('disconnected', 'TERMINAL INIT FAILED');
-    if (container) container.textContent = 'xterm.js assets could not be loaded. Check network connectivity and reload.';
+    if (container) {
+      container.textContent = 'xterm.js assets could not be loaded. Check network connectivity and reload.';
+    }
     return;
   }
-  const term = new Terminal({ cursorBlink: true, convertEol: true, scrollback: 3000, fontFamily: 'IBM Plex Mono, monospace', fontSize: 14, theme: { background: '#07141a', foreground: '#c0d9d6', cursor: '#67e1d1', selectionBackground: '#1c4b50', black: '#102127', red: '#ef7777', green: '#78d6a2', yellow: '#d9bd75', blue: '#78a9d5', magenta: '#c49bd7', cyan: '#67d9cf', white: '#d5e6e2', brightBlack: '#527078', brightRed: '#ff9292', brightGreen: '#a0edbb', brightYellow: '#f0d58e', brightBlue: '#9ac5ec', brightMagenta: '#d9b0eb', brightCyan: '#8cf0e6', brightWhite: '#f3fbf8' } });
-  const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open(container);
-  let socket, reconnectTimer, manuallyClosed = false, selectedScenario = '', sessionId = '', scenarioData = null, hintCount = 0;
-  const sendResize = () => { if (socket?.readyState === WebSocket.OPEN && term.cols > 0 && term.rows > 0) socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows })); };
+
+  const term = new Terminal({
+    cursorBlink: true,
+    convertEol: true,
+    scrollback: 3000,
+    fontFamily: 'IBM Plex Mono, monospace',
+    fontSize: 14,
+    theme: {
+      background: '#07141a',
+      foreground: '#c0d9d6',
+      cursor: '#67e1d1',
+      selectionBackground: '#1c4b50',
+      black: '#102127',
+      red: '#ef7777',
+      green: '#78d6a2',
+      yellow: '#d9bd75',
+      blue: '#78a9d5',
+      magenta: '#c49bd7',
+      cyan: '#67d9cf',
+      white: '#d5e6e2',
+      brightBlack: '#527078',
+      brightRed: '#ff9292',
+      brightGreen: '#a0edbb',
+      brightYellow: '#f0d58e',
+      brightBlue: '#9ac5ec',
+      brightMagenta: '#d9b0eb',
+      brightCyan: '#8cf0e6',
+      brightWhite: '#f3fbf8',
+    },
+  });
+
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(container);
+
+  let socket;
+  let reconnectTimer;
+  let manuallyClosed = false;
+  let selectedScenario = new URLSearchParams(location.search).get('scenario') || '';
+  let scenariosList = [];
+  let sessionId = '';
+  let scenarioData = null;
+  let hintCount = 0;
+
+  const sendResize = () => {
+    if (socket?.readyState === WebSocket.OPEN && term.cols > 0 && term.rows > 0) {
+      socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    }
+  };
+
   const connect = () => {
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const query = selectedScenario ? `?scenario=${encodeURIComponent(selectedScenario)}` : '';
-    const currentSocket = new WebSocket(`${scheme}//${location.host}/ws${query}`); socket = currentSocket; status('', 'CONNECTING');
-    currentSocket.onopen = () => { if (socket !== currentSocket) return; status('connected', 'CONNECTED'); fit.fit(); sendResize(); };
-    currentSocket.onmessage = (event) => { if (socket !== currentSocket) return; let frame; try { frame = JSON.parse(event.data); } catch { return; }
-      if (frame.type === 'output') term.write(frame.data || '');
-      else if (frame.type === 'error') term.writeln(`\r\n\x1b[31m[link error] ${frame.message || 'unknown error'}\x1b[0m`);
-      else if (frame.type === 'session') { sessionId = frame.data || ''; $('#session-state').textContent = sessionId ? sessionId.slice(0, 12) : 'CONNECTED'; }
-      else if (frame.type === 'status') { if (frame.data === 'connected') status('connected', 'CONNECTED'); else if (frame.data === 'closed') status('disconnected', 'SESSION CLOSED'); }
+    const currentSocket = new WebSocket(`${scheme}//${location.host}/ws${query}`);
+    socket = currentSocket;
+    status('', 'CONNECTING');
+
+    currentSocket.onopen = () => {
+      if (socket !== currentSocket) return;
+      status('connected', 'CONNECTED');
+      fit.fit();
+      sendResize();
     };
-    currentSocket.onclose = () => { if (socket !== currentSocket) return; if (!manuallyClosed) { status('disconnected', 'RECONNECTING'); reconnectTimer = setTimeout(connect, 1800); } };
-    currentSocket.onerror = () => { if (socket === currentSocket) status('disconnected', 'LINK ERROR'); };
+
+    currentSocket.onmessage = (event) => {
+      if (socket !== currentSocket) return;
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (frame.type === 'output') {
+        term.write(frame.data || '');
+      } else if (frame.type === 'error') {
+        term.writeln(`\r\n\x1b[31m[link error] ${frame.message || 'unknown error'}\x1b[0m`);
+      } else if (frame.type === 'session') {
+        sessionId = frame.data || '';
+        $('#session-state').textContent = sessionId ? sessionId.slice(0, 12) : 'CONNECTED';
+      } else if (frame.type === 'status') {
+        if (frame.data === 'connected') {
+          status('connected', 'CONNECTED');
+        } else if (frame.data === 'closed') {
+          status('disconnected', 'SESSION CLOSED');
+        }
+      }
+    };
+
+    currentSocket.onclose = () => {
+      if (socket !== currentSocket) return;
+      if (!manuallyClosed) {
+        status('disconnected', 'RECONNECTING');
+        reconnectTimer = setTimeout(connect, 1800);
+      }
+    };
+
+    currentSocket.onerror = () => {
+      if (socket === currentSocket) {
+        status('disconnected', 'LINK ERROR');
+      }
+    };
   };
-  const resetHost = () => { manuallyClosed = true; clearTimeout(reconnectTimer); if (socket) socket.close(); term.reset(); sessionId = ''; manuallyClosed = false; connect(); };
+
+  const resetHost = () => {
+    manuallyClosed = true;
+    clearTimeout(reconnectTimer);
+    if (socket) {
+      socket.close();
+    }
+    term.reset();
+    sessionId = '';
+    $('#debrief').replaceChildren();
+    manuallyClosed = false;
+    connect();
+    term.focus();
+  };
+
   const renderScenario = (scenario) => {
-    scenarioData = scenario || {}; hintCount = 0; $('#scenario-meta').replaceChildren();
-    [['CATEGORY', scenarioData.category], ['DIFFICULTY', scenarioData.difficulty], ['EST. TIME', scenarioData.estimated_minutes ? `${scenarioData.estimated_minutes} min` : '']].forEach(([label, value]) => { if (!value) return; const item = document.createElement('div'); item.innerHTML = `<span>${label}</span><b></b>`; item.querySelector('b').textContent = value; $('#scenario-meta').append(item); });
+    scenarioData = scenario || {};
+    hintCount = 0;
+    $('#scenario-meta').replaceChildren();
+    [
+      ['CATEGORY', scenarioData.category],
+      ['DIFFICULTY', scenarioData.difficulty],
+      ['EST. TIME', scenarioData.estimated_minutes ? `${scenarioData.estimated_minutes} min` : ''],
+    ].forEach(([label, value]) => {
+      if (!value) return;
+      const item = document.createElement('div');
+      item.innerHTML = `<span>${label}</span><b></b>`;
+      item.querySelector('b').textContent = value;
+      $('#scenario-meta').append(item);
+    });
     $('#scenario-brief').textContent = scenarioData.brief || 'No mission brief is available.';
-    $('#hint-list').replaceChildren(); $('#next-hint').disabled = !(scenarioData.hints || []).length;
-    const fields = $('#report-fields'); fields.replaceChildren();
-    (scenarioData.report_fields || []).forEach((field) => { const name = typeof field === 'string' ? field : field.id; const labelText = typeof field === 'string' ? field.replaceAll('_', ' ') : field.label || name.replaceAll('_', ' '); const label = document.createElement('label'); label.className = 'field-label'; label.textContent = labelText; const input = document.createElement('input'); input.name = name; input.autocomplete = 'off'; input.required = true; if (field.placeholder) input.placeholder = field.placeholder; label.append(input); fields.append(label); });
+    const footerEl = $('#scenario-footer');
+    if (footerEl) {
+      footerEl.textContent = scenarioData.title
+        ? `▴ ${scenarioData.title.toUpperCase()}`
+        : '▴ INCIDENT RESPONSE SIMULATOR';
+    }
+    $('#hint-list').replaceChildren();
+    $('#next-hint').disabled = !(scenarioData.hints || []).length;
+
+    const fields = $('#report-fields');
+    fields.replaceChildren();
+    (scenarioData.report_fields || []).forEach((field) => {
+      const name = typeof field === 'string' ? field : field.id;
+      const labelText = typeof field === 'string'
+        ? field.replaceAll('_', ' ')
+        : field.label || name.replaceAll('_', ' ');
+      const label = document.createElement('label');
+      label.className = 'field-label';
+      label.textContent = labelText;
+      const input = document.createElement('input');
+      input.name = name;
+      input.autocomplete = 'off';
+      input.required = true;
+      if (field.placeholder) {
+        input.placeholder = field.placeholder;
+      }
+      label.append(input);
+      fields.append(label);
+    });
     $('#debrief').replaceChildren();
   };
-  const api = async (url, options) => { const response = await fetch(url, options); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); };
+
+  const api = async (url, options) => {
+    const response = await fetch(url, options);
+    if (!response.ok) {
+      throw new Error(`Request failed (${response.status})`);
+    }
+    return response.json();
+  };
+
   const loadScenarios = async () => {
     try {
-      const result = await api('/api/scenarios'); const scenarios = Array.isArray(result) ? result : result.scenarios || [];
-      const select = $('#scenario-select'); select.replaceChildren();
-      scenarios.forEach((scenario) => { const option = document.createElement('option'); option.value = scenario.id; option.textContent = scenario.title || scenario.id; select.append(option); });
-      if (!scenarios.length) return;
-      const queryId = new URLSearchParams(location.search).get('scenario'); selectedScenario = scenarios.some((item) => item.id === queryId) ? queryId : scenarios[0].id; select.value = selectedScenario;
-      renderScenario(scenarios.find((item) => item.id === selectedScenario));
-    } catch (error) { $('#scenario-brief').textContent = `Scenario list unavailable: ${error.message}`; }
+      const result = await api('/api/scenarios');
+      scenariosList = Array.isArray(result) ? result : result.scenarios || [];
+      const select = $('#scenario-select');
+      select.replaceChildren();
+      scenariosList.forEach((scenario) => {
+        const option = document.createElement('option');
+        option.value = scenario.id;
+        option.textContent = scenario.title || scenario.id;
+        select.append(option);
+      });
+      if (!scenariosList.length) return;
+      selectedScenario = scenariosList.some((item) => item.id === selectedScenario)
+        ? selectedScenario
+        : scenariosList[0].id;
+      select.value = selectedScenario;
+      renderScenario(scenariosList.find((item) => item.id === selectedScenario));
+    } catch (error) {
+      $('#scenario-brief').textContent = `Scenario list unavailable: ${error.message}`;
+    }
   };
-  $('#scenario-select').addEventListener('change', (event) => { selectedScenario = event.target.value; resetHost(); });
-  $('#reset-host').addEventListener('click', resetHost);
-  $('#toggle-console').addEventListener('click', (event) => { const hidden = document.body.classList.toggle('console-hidden'); event.currentTarget.textContent = hidden ? 'Show Console' : 'Hide Console'; event.currentTarget.setAttribute('aria-expanded', String(!hidden)); requestAnimationFrame(() => { fit.fit(); sendResize(); }); });
-  document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => { document.querySelectorAll('.tab').forEach((item) => { const active = item === tab; item.classList.toggle('active', active); item.setAttribute('aria-selected', String(active)); }); document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== tab.dataset.panel; panel.classList.toggle('active', panel.id === tab.dataset.panel); }); }));
-  $('#next-hint').addEventListener('click', () => { const hints = scenarioData?.hints || []; if (hintCount >= hints.length) return; const hint = hints[hintCount++]; const item = document.createElement('li'); item.textContent = typeof hint === 'string' ? hint : `${hint.title ? `${hint.title}: ` : ''}${hint.body || ''}`; $('#hint-list').append(item); if (hintCount >= hints.length) $('#next-hint').disabled = true; });
-  $('#report-form').addEventListener('submit', async (event) => { event.preventDefault(); const button = event.currentTarget.querySelector('button[type=submit]'); button.disabled = true; $('#debrief').textContent = 'Evaluating report…'; const answers = Object.fromEntries(new FormData(event.currentTarget).entries());
-    try { const result = await api('/api/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, answers }) }); renderDebrief(result); }
-    catch (error) { $('#debrief').textContent = `Report could not be evaluated: ${error.message}`; }
-    finally { button.disabled = false; }
+
+  $('#scenario-select').addEventListener('change', (event) => {
+    selectedScenario = event.target.value;
+    const nextUrl = `${location.pathname}?scenario=${encodeURIComponent(selectedScenario)}`;
+    history.replaceState(null, '', nextUrl);
+    renderScenario(scenariosList.find((item) => item.id === selectedScenario));
+    resetHost();
   });
-  function renderDebrief(result) { const root = $('#debrief'); root.replaceChildren(); const heading = document.createElement('h2'); heading.textContent = result.passed ? 'After-Action Debrief · Passed' : 'After-Action Debrief'; heading.className = result.passed ? 'passed' : 'failed'; root.append(heading); const score = document.createElement('p'); score.textContent = `Score: ${result.score ?? 0} / ${result.maxScore ?? result.max_score ?? 0}`; root.append(score); if (result.summary) { const summary = document.createElement('p'); summary.textContent = result.summary; root.append(summary); } const checks = document.createElement('ul'); (result.checks || []).forEach((check) => { const li = document.createElement('li'); const ok = typeof check === 'object' ? check.passed : false; li.textContent = `${ok ? '✓' : '•'} ${typeof check === 'string' ? check : check.label || check.name || check.detail || ''}`; checks.append(li); }); root.append(checks); (result.collateralDamage || result.collateral_damage || []).forEach((warning) => { const item = document.createElement('p'); item.className = 'warning'; item.textContent = `Collateral damage: ${typeof warning === 'string' ? warning : warning.message || warning.description || JSON.stringify(warning)}`; root.append(item); }); }
-  term.onData((data) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'input', data })); });
-  window.addEventListener('resize', () => { fit.fit(); sendResize(); });
-  term.onResize(({ cols, rows }) => { if (socket?.readyState === WebSocket.OPEN && cols > 0 && rows > 0) socket.send(JSON.stringify({ type: 'resize', cols, rows })); });
-  connect(); loadScenarios();
-  window.addEventListener('beforeunload', () => { manuallyClosed = true; clearTimeout(reconnectTimer); socket?.close(); });
+
+  $('#reset-host').addEventListener('click', resetHost);
+
+  $('#toggle-console').addEventListener('click', (event) => {
+    const hidden = document.body.classList.toggle('console-hidden');
+    event.currentTarget.textContent = hidden ? 'Show Console' : 'Hide Console';
+    event.currentTarget.setAttribute('aria-expanded', String(!hidden));
+    requestAnimationFrame(() => {
+      fit.fit();
+      sendResize();
+    });
+  });
+
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((item) => {
+        const active = item === tab;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-selected', String(active));
+      });
+      document.querySelectorAll('.tab-panel').forEach((panel) => {
+        const active = panel.id === tab.dataset.panel;
+        panel.hidden = !active;
+        panel.classList.toggle('active', active);
+      });
+    });
+  });
+
+  $('#next-hint').addEventListener('click', () => {
+    const hints = scenarioData?.hints || [];
+    if (hintCount >= hints.length) return;
+    const hint = hints[hintCount++];
+    const item = document.createElement('li');
+    item.textContent = typeof hint === 'string'
+      ? hint
+      : `${hint.title ? `${hint.title}: ` : ''}${hint.body || ''}`;
+    $('#hint-list').append(item);
+    if (hintCount >= hints.length) {
+      $('#next-hint').disabled = true;
+    }
+  });
+
+  $('#report-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector('button[type=submit]');
+    if (!sessionId || socket?.readyState !== WebSocket.OPEN) {
+      $('#debrief').textContent = 'Active host session required — click Reset Host to reconnect before submitting.';
+      return;
+    }
+    button.disabled = true;
+    $('#debrief').textContent = 'Evaluating report…';
+    const answers = Object.fromEntries(new FormData(event.currentTarget).entries());
+    try {
+      const result = await api('/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, answers }),
+      });
+      renderDebrief(result);
+    } catch (error) {
+      $('#debrief').textContent = `Report could not be evaluated: ${error.message}`;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  function renderDebrief(result) {
+    const root = $('#debrief');
+    root.replaceChildren();
+    const heading = document.createElement('h2');
+    heading.textContent = result.passed ? 'After-Action Debrief · Passed' : 'After-Action Debrief';
+    heading.className = result.passed ? 'passed' : 'failed';
+    root.append(heading);
+
+    const score = document.createElement('p');
+    score.textContent = `Score: ${result.score ?? 0} / ${result.maxScore ?? result.max_score ?? 0}`;
+    root.append(score);
+
+    if (result.summary) {
+      const summary = document.createElement('p');
+      summary.textContent = result.summary;
+      root.append(summary);
+    }
+
+    const checks = document.createElement('ul');
+    (result.checks || []).forEach((check) => {
+      const li = document.createElement('li');
+      const ok = typeof check === 'object' ? Boolean(check.passed) : false;
+      const label = typeof check === 'string' ? check : (check.label || check.name || '');
+      const detail = typeof check === 'object' && check.detail ? check.detail : '';
+      li.textContent = `${ok ? '✓' : '✗'} ${label}${label && detail ? ' — ' : ''}${detail}`;
+      checks.append(li);
+    });
+    root.append(checks);
+
+    (result.collateralDamage || result.collateral_damage || []).forEach((warning) => {
+      const item = document.createElement('p');
+      item.className = 'warning';
+      const text = typeof warning === 'string'
+        ? warning
+        : warning.message || warning.description || JSON.stringify(warning);
+      item.textContent = `Collateral damage: ${text}`;
+      root.append(item);
+    });
+  }
+
+  term.onData((data) => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'input', data }));
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    fit.fit();
+    sendResize();
+  });
+
+  term.onResize(({ cols, rows }) => {
+    if (socket?.readyState === WebSocket.OPEN && cols > 0 && rows > 0) {
+      socket.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  });
+
+  loadScenarios().finally(() => connect());
+
+  window.addEventListener('beforeunload', () => {
+    manuallyClosed = true;
+    clearTimeout(reconnectTimer);
+    socket?.close();
+  });
+
   setTimeout(() => term.focus(), 80);
 })();

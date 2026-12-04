@@ -23,12 +23,16 @@ world:
   report_fields:
     - id: rogue_pid
       label: Rogue process PID
+      placeholder: "e.g. 123"
     - id: c2_addr
       label: C2 address
+      placeholder: "e.g. 198.51.100.10:443"
     - id: override_token
       label: Override token
+      placeholder: "e.g. ECH0-..."
     - id: relay_key
       label: Relay key
+      placeholder: "e.g. ECHO-..."
   evaluation:
     iocs:
       - field_id: rogue_pid
