@@ -87,6 +87,8 @@ var builtinRegistry = map[string]builtinFunc{
 
 	// Process & session
 	"ps":      cmdPs,
+	"ss":      cmdSs,
+	"netstat": cmdNetstat,
 	"kill":    cmdKill,
 	"env":     cmdEnv,
 	"id":      cmdID,
