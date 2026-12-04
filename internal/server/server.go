@@ -202,6 +202,7 @@ func (h *Handler) HandleEvaluate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "scenario catalog unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		SessionID string            `json:"sessionId"`
 		Answers   map[string]string `json:"answers"`
