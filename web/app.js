@@ -195,32 +195,173 @@
     try {
       const result = await api('/api/scenarios');
       scenariosList = Array.isArray(result) ? result : result.scenarios || [];
-      const select = $('#scenario-select');
-      select.replaceChildren();
-      scenariosList.forEach((scenario) => {
-        const option = document.createElement('option');
-        option.value = scenario.id;
-        option.textContent = scenario.title || scenario.id;
-        select.append(option);
-      });
+      renderIncidentList();
       if (!scenariosList.length) return;
       selectedScenario = scenariosList.some((item) => item.id === selectedScenario)
         ? selectedScenario
         : scenariosList[0].id;
-      select.value = selectedScenario;
+      renderIncidentList();
       renderScenario(scenariosList.find((item) => item.id === selectedScenario));
     } catch (error) {
       $('#scenario-brief').textContent = `Scenario list unavailable: ${error.message}`;
     }
   };
 
-  $('#scenario-select').addEventListener('change', (event) => {
-    selectedScenario = event.target.value;
+  const selectScenario = (id) => {
+    selectedScenario = id;
     const nextUrl = `${location.pathname}?scenario=${encodeURIComponent(selectedScenario)}`;
     history.replaceState(null, '', nextUrl);
     renderScenario(scenariosList.find((item) => item.id === selectedScenario));
+    renderIncidentList();
     resetHost();
+  };
+
+  // ---- Case-file drawer -------------------------------------------------
+  const drawer = $('#incident-drawer');
+  const backdrop = $('#drawer-backdrop');
+  const openButton = $('#open-incidents');
+  let detailScenario = null;
+  let backdropTimer;
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  };
+
+  const metaFor = (scenario) => [
+    scenario.category,
+    scenario.difficulty,
+    scenario.estimated_minutes ? `~${scenario.estimated_minutes} min` : '',
+  ].filter(Boolean);
+
+  function renderIncidentList() {
+    const list = $('#incident-list');
+    if (!list) return;
+    list.replaceChildren();
+    if (!scenariosList.length) {
+      list.append(el('li', 'incident-empty', 'No incidents are available right now.'));
+      return;
+    }
+    scenariosList.forEach((scenario, index) => {
+      const item = el('li');
+      const card = el('button', 'incident-card');
+      card.type = 'button';
+      const active = scenario.id === selectedScenario;
+      card.classList.toggle('active', active);
+      const top = el('span', 'incident-card-top');
+      top.append(el('span', 'case-no', `CASE ${String(index + 1).padStart(3, '0')}`));
+      if (active) top.append(el('span', 'active-stamp', 'ACTIVE'));
+      card.append(top, el('span', 'incident-title', scenario.title || scenario.id));
+      const meta = el('span', 'incident-meta');
+      metaFor(scenario).forEach((value) => meta.append(el('span', 'chip', value)));
+      card.append(meta);
+      card.addEventListener('click', () => showDetail(scenario));
+      item.append(card);
+      list.append(item);
+    });
+  }
+
+  const showList = () => {
+    detailScenario = null;
+    $('#drawer-detail').hidden = true;
+    $('#drawer-list').hidden = false;
+    $('#drawer-title').textContent = 'Select an incident';
+    const activeCard = drawer.querySelector('.incident-card.active') || drawer.querySelector('.incident-card');
+    (activeCard || $('#close-incidents')).focus();
+  };
+
+  function showDetail(scenario) {
+    detailScenario = scenario;
+    $('#drawer-title').textContent = scenario.title || scenario.id;
+    const chips = $('#detail-chips');
+    chips.replaceChildren();
+    metaFor(scenario).forEach((value) => chips.append(el('span', 'chip', value)));
+    if (scenario.id === selectedScenario) chips.append(el('span', 'chip chip-active', 'ACTIVE'));
+    $('#detail-brief').textContent = scenario.brief || 'No briefing is available for this incident.';
+    const objectives = $('#detail-objectives');
+    objectives.replaceChildren();
+    const fields = scenario.report_fields || [];
+    if (!fields.length) {
+      objectives.append(el('li', '', 'Investigate the host and document what you find.'));
+    }
+    fields.forEach((field) => {
+      const label = typeof field === 'string'
+        ? field.replaceAll('_', ' ')
+        : field.label || String(field.id || '').replaceAll('_', ' ');
+      const li = el('li');
+      li.append(el('span', 'objective-verb', 'Identify: '), document.createTextNode(label));
+      objectives.append(li);
+    });
+    const begin = $('#detail-begin');
+    begin.textContent = scenario.id === selectedScenario ? 'Resume Investigation' : 'Begin Investigation';
+    $('#drawer-list').hidden = true;
+    $('#drawer-detail').hidden = false;
+    drawer.querySelector('.folder-body').scrollTop = 0;
+    begin.focus();
+  }
+
+  const isDrawerOpen = () => drawer.classList.contains('open');
+
+  const openDrawer = () => {
+    clearTimeout(backdropTimer);
+    backdrop.hidden = false;
+    drawer.setAttribute('aria-hidden', 'false');
+    openButton.setAttribute('aria-expanded', 'true');
+    renderIncidentList();
+    requestAnimationFrame(() => {
+      backdrop.classList.add('open');
+      drawer.classList.add('open');
+      showList();
+    });
+  };
+
+  const closeDrawer = () => {
+    if (!isDrawerOpen()) return;
+    drawer.classList.remove('open');
+    backdrop.classList.remove('open');
+    drawer.setAttribute('aria-hidden', 'true');
+    openButton.setAttribute('aria-expanded', 'false');
+    backdropTimer = setTimeout(() => { backdrop.hidden = true; }, 300);
+    term.focus();
+  };
+
+  openButton.addEventListener('click', () => (isDrawerOpen() ? closeDrawer() : openDrawer()));
+  $('#close-incidents').addEventListener('click', closeDrawer);
+  backdrop.addEventListener('click', closeDrawer);
+  $('#detail-back').addEventListener('click', showList);
+  $('#detail-begin').addEventListener('click', () => {
+    const scenario = detailScenario;
+    if (scenario && scenario.id !== selectedScenario) {
+      selectScenario(scenario.id);
+    }
+    closeDrawer();
   });
+
+  document.addEventListener('keydown', (event) => {
+    if (!isDrawerOpen()) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDrawer();
+      return;
+    }
+    if (event.key === 'Tab') {
+      const focusable = [...drawer.querySelectorAll('button:not([disabled])')]
+        .filter((node) => node.offsetParent !== null);
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !drawer.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !drawer.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  }, true);
 
   $('#reset-host').addEventListener('click', resetHost);
 
@@ -344,7 +485,11 @@
     }
   });
 
-  loadScenarios().finally(() => connect());
+  const hadScenarioParam = new URLSearchParams(location.search).has('scenario');
+  loadScenarios().finally(() => {
+    connect();
+    if (!hadScenarioParam) openDrawer();
+  });
 
   window.addEventListener('beforeunload', () => {
     manuallyClosed = true;
@@ -352,5 +497,5 @@
     socket?.close();
   });
 
-  setTimeout(() => term.focus(), 80);
+  setTimeout(() => { if (!isDrawerOpen()) term.focus(); }, 80);
 })();

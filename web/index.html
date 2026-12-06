@@ -12,7 +12,7 @@
 </head>
 <body>
   <main class="console-shell">
-    <header><div class="brand"><span class="sigil">◉</span><div><h1>Echoes of the Drowned</h1><p>CYBER INCIDENT RESPONSE SIMULATOR</p></div></div><div class="top-controls"><label for="scenario-select">SCENARIO</label><select id="scenario-select" aria-label="Scenario"></select><button id="reset-host" type="button">Reset Host</button><button id="toggle-console" type="button" aria-expanded="true">Hide Console</button><div class="connection"><span id="status-dot"></span><span id="status-label">CONNECTING</span></div></div></header>
+    <header><div class="brand"><span class="sigil">◉</span><div><h1>Echoes of the Drowned</h1><p>CYBER INCIDENT RESPONSE SIMULATOR</p></div></div><div class="top-controls"><button id="open-incidents" class="open-incidents" type="button" aria-controls="incident-drawer" aria-expanded="false" aria-haspopup="dialog"><span aria-hidden="true">▤</span> Incidents</button><button id="reset-host" type="button">Reset Host</button><button id="toggle-console" type="button" aria-expanded="true">Hide Console</button><div class="connection"><span id="status-dot"></span><span id="status-label">CONNECTING</span></div></div></header>
     <div class="workspace"><section class="terminal-frame" aria-label="Virtual investigation terminal"><div id="terminal"></div></section>
       <aside id="incident-console" aria-label="Incident Console">
         <div class="panel-title"><span>INCIDENT CONSOLE</span><span class="live-mark">● LIVE CASE</span></div>
@@ -24,6 +24,21 @@
     </div>
     <footer><span>SECURE CHANNEL <b>ENCRYPTED</b></span><span>SESSION <b id="session-state">INITIALIZING</b></span><span id="scenario-footer">▴ INCIDENT RESPONSE SIMULATOR</span></footer>
   </main>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="incident-drawer" class="incident-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden="true" tabindex="-1">
+    <div class="folder-tab" aria-hidden="true">CASE FILES</div>
+    <div class="folder-body">
+      <div class="drawer-head"><div><p class="drawer-kicker">CLASSIFIED · INCIDENT DOSSIERS</p><h2 id="drawer-title">Select an incident</h2></div><button id="close-incidents" class="drawer-close" type="button" aria-label="Close case files">×</button></div>
+      <section id="drawer-list" class="drawer-view" aria-label="Incident list"><p class="drawer-help">Choose a case to review its brief and objectives.</p><ul id="incident-list" class="incident-list"></ul></section>
+      <section id="drawer-detail" class="drawer-view" aria-label="Incident details" hidden>
+        <div id="detail-chips" class="detail-chips"></div>
+        <h3 class="dossier-heading">WHAT HAPPENED</h3><p id="detail-brief" class="dossier-text"></p>
+        <h3 class="dossier-heading">WHAT YOU NEED TO DO</h3><ol id="detail-objectives" class="objective-list"></ol>
+        <p class="dossier-note">Investigate in the terminal, then submit your findings in the <b>Incident Report</b> tab of the Incident Console.</p>
+        <div class="drawer-actions"><button id="detail-back" class="drawer-btn" type="button">← Back</button><button id="detail-begin" class="drawer-btn primary" type="button">Begin Investigation</button></div>
+      </section>
+    </div>
+  </aside>
   <script src="app.js"></script>
 </body>
 </html>
