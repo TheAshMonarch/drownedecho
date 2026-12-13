@@ -259,7 +259,7 @@ func TestEndToEndMultiScenarioCatalogAndEvaluation(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	// 1. GET /api/scenarios returns both scenarios ordered by Act without leaking evaluation secrets.
+	// 1. GET /api/scenarios returns all 5 scenarios ordered by Act without leaking evaluation secrets.
 	resp, err := http.Get(ts.URL + "/api/scenarios")
 	if err != nil {
 		t.Fatalf("GET /api/scenarios: %v", err)
@@ -269,7 +269,22 @@ func TestEndToEndMultiScenarioCatalogAndEvaluation(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/scenarios status=%d err=%v body=%s", resp.StatusCode, err, string(rawBody))
 	}
-	for _, secret := range []string{"telemetry_ops", "04:18:33", "ECH0-7749-DROWNED", "ECHO-DROWNED-7749-ABYSSAL"} {
+	for _, secret := range []string{
+		"telemetry_ops",
+		"04:18:33",
+		"ECH0-7749-DROWNED",
+		"ECHO-DROWNED-7749-ABYSSAL",
+		"198.51.100.88",
+		"/cgi-bin/status.sh",
+		"/tmp/.sys_chk.sh",
+		"203.0.113.142",
+		"198.51.100.209:8443",
+		".jndi_worker",
+		"liblzma.so.5.6.1",
+		"bad-3-corrupt_lzma2.xz",
+		"XZ-ED448-HOOK-9F2A",
+		"192.0.2.91",
+	} {
 		if strings.Contains(string(rawBody), secret) {
 			t.Fatalf("/api/scenarios leaked evaluation secret %q: %s", secret, string(rawBody))
 		}
@@ -278,8 +293,20 @@ func TestEndToEndMultiScenarioCatalogAndEvaluation(t *testing.T) {
 	if err := json.Unmarshal(rawBody, &scenarios); err != nil {
 		t.Fatalf("unmarshal /api/scenarios: %v", err)
 	}
-	if len(scenarios) != 2 || scenarios[0].ID != "act1-abyssal-relay" || scenarios[1].ID != "drill2-auth-log" {
-		t.Fatalf("unexpected scenarios: %+v", scenarios)
+	wantIDs := []string{
+		"act1-abyssal-relay",
+		"drill2-auth-log",
+		"drill3-shellshock",
+		"drill4-log4shell",
+		"drill5-xz-backdoor",
+	}
+	if len(scenarios) != len(wantIDs) {
+		t.Fatalf("unexpected scenario count: got %d, want %d (%+v)", len(scenarios), len(wantIDs), scenarios)
+	}
+	for i, wantID := range wantIDs {
+		if scenarios[i].ID != wantID {
+			t.Fatalf("scenario[%d].ID = %q, want %q", i, scenarios[i].ID, wantID)
+		}
 	}
 	for _, sc := range scenarios {
 		if sc.Brief == "" || len(sc.Hints) == 0 || len(sc.ReportFields) == 0 {
@@ -419,5 +446,110 @@ func TestEndToEndMultiScenarioCatalogAndEvaluation(t *testing.T) {
 	case <-closed2:
 	case <-ctx2.Done():
 		t.Fatalf("Drill 2 session did not close on exit")
+	}
+
+	// 4. Drill 3 (Shellshock): grep Apache access log, kill rogue PID 412, and evaluate.
+	ctx3, cancel3, conn3, sid3, tr3, closed3 := dialScenario(t, "drill3-shellshock")
+	defer cancel3()
+	defer conn3.CloseNow()
+
+	for _, cmd := range []string{
+		"grep '() {' /var/log/apache2/access.log\r",
+		"kill 412\r",
+		"echo DONE_3\r",
+	} {
+		if err := wsjson.Write(ctx3, conn3, server.ClientFrame{Type: "input", Data: cmd}); err != nil {
+			t.Fatalf("write %q: %v", cmd, err)
+		}
+	}
+	tr3.WaitFor(t, "DONE_3", 5*time.Second)
+	out3 := tr3.String()
+	if !strings.Contains(out3, "198.51.100.88") || !strings.Contains(out3, "/cgi-bin/status.sh") {
+		t.Fatalf("Drill 3 grep missing expected Shellshock log entry:\n%s", out3)
+	}
+	res3 := postEvaluate(t, sid3, map[string]string{
+		"attacker_ip":    "198.51.100.88",
+		"targeted_cgi":   "/cgi-bin/status.sh",
+		"dropped_script": "/tmp/.sys_chk.sh",
+	})
+	if !res3.Passed || res3.Score != 4 || res3.MaxScore != 4 || len(res3.CollateralDamage) != 0 {
+		t.Fatalf("Drill 3 evaluation = %+v, want Passed=true 4/4 no collateral", res3)
+	}
+	_ = wsjson.Write(ctx3, conn3, server.ClientFrame{Type: "input", Data: "exit\r"})
+	select {
+	case <-closed3:
+	case <-ctx3.Done():
+		t.Fatalf("Drill 3 session did not close on exit")
+	}
+
+	// 5. Drill 4 (Log4Shell): grep billing app log, kill rogue PID 684, and evaluate.
+	ctx4, cancel4, conn4, sid4, tr4, closed4 := dialScenario(t, "drill4-log4shell")
+	defer cancel4()
+	defer conn4.CloseNow()
+
+	for _, cmd := range []string{
+		"grep -i jndi /var/log/billing/app.log\r",
+		"kill 684\r",
+		"echo DONE_4\r",
+	} {
+		if err := wsjson.Write(ctx4, conn4, server.ClientFrame{Type: "input", Data: cmd}); err != nil {
+			t.Fatalf("write %q: %v", cmd, err)
+		}
+	}
+	tr4.WaitFor(t, "DONE_4", 5*time.Second)
+	out4 := tr4.String()
+	if !strings.Contains(out4, "203.0.113.142:1389") {
+		t.Fatalf("Drill 4 grep missing expected JNDI log entry:\n%s", out4)
+	}
+	res4 := postEvaluate(t, sid4, map[string]string{
+		"attacker_ip":   "203.0.113.142",
+		"ldap_endpoint": "ldap://203.0.113.142:1389",
+		"decoded_c2":    "198.51.100.209:8443",
+		"rogue_pid":     "684",
+	})
+	if !res4.Passed || res4.Score != 5 || res4.MaxScore != 5 || len(res4.CollateralDamage) != 0 {
+		t.Fatalf("Drill 4 evaluation = %+v, want Passed=true 5/5 no collateral", res4)
+	}
+	_ = wsjson.Write(ctx4, conn4, server.ClientFrame{Type: "input", Data: "exit\r"})
+	select {
+	case <-closed4:
+	case <-ctx4.Done():
+		t.Fatalf("Drill 4 session did not close on exit")
+	}
+
+	// 6. Drill 5 (XZ Utils): inspect binary fixture with strings + base64 -d, kill PID 739, and evaluate.
+	ctx5, cancel5, conn5, sid5, tr5, closed5 := dialScenario(t, "drill5-xz-backdoor")
+	defer cancel5()
+	defer conn5.CloseNow()
+
+	for _, cmd := range []string{
+		"strings /opt/build/xz-5.6.1/tests/files/bad-3-corrupt_lzma2.xz\r",
+		"echo WFotRUQ0NDgtSE9PSy05RjJBCg== | base64 -d\r",
+		"kill 739\r",
+		"echo DONE_5\r",
+	} {
+		if err := wsjson.Write(ctx5, conn5, server.ClientFrame{Type: "input", Data: cmd}); err != nil {
+			t.Fatalf("write %q: %v", cmd, err)
+		}
+	}
+	tr5.WaitFor(t, "DONE_5", 5*time.Second)
+	out5 := tr5.String()
+	if !strings.Contains(out5, "TRIGGER_FINGERPRINT_B64=") || !strings.Contains(out5, "XZ-ED448-HOOK-9F2A") {
+		t.Fatalf("Drill 5 fixture inspection missing expected decoded fingerprint:\n%s", out5)
+	}
+	res5 := postEvaluate(t, sid5, map[string]string{
+		"tampered_library":    "/usr/lib/x86_64-linux-gnu/liblzma.so.5.6.1",
+		"fixture_path":        "/opt/build/xz-5.6.1/tests/files/bad-3-corrupt_lzma2.xz",
+		"trigger_fingerprint": "XZ-ED448-HOOK-9F2A",
+		"c2_endpoint":         "192.0.2.91:443",
+	})
+	if !res5.Passed || res5.Score != 5 || res5.MaxScore != 5 || len(res5.CollateralDamage) != 0 {
+		t.Fatalf("Drill 5 evaluation = %+v, want Passed=true 5/5 no collateral", res5)
+	}
+	_ = wsjson.Write(ctx5, conn5, server.ClientFrame{Type: "input", Data: "exit\r"})
+	select {
+	case <-closed5:
+	case <-ctx5.Done():
+		t.Fatalf("Drill 5 session did not close on exit")
 	}
 }

@@ -4,7 +4,6 @@ package shell
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -458,6 +457,15 @@ func (s *Session) Cwd() string {
 	return cleanVirtual(s.runner.Dir)
 }
 
+// History returns a defensive copy of the session's command history.
+func (s *Session) History() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.history))
+	copy(out, s.history)
+	return out
+}
+
 // Prompt formats the interactive shell prompt for the current user, host, and working directory.
 func (s *Session) Prompt() string {
 	cwd := s.Cwd()
@@ -613,6 +621,8 @@ func runSessionStream(ctx context.Context, fsys vfs.FileSystem, meta vfs.WorldMe
 		echoOut = safeOut
 	}
 	reader := newTerminalLineReader(inReader, echoOut)
+	reader.historyFn = sess.History
+	reader.promptFn = sess.Prompt
 
 	for {
 		line, rerr := reader.ReadLine()
@@ -729,6 +739,11 @@ func (s *Session) execMiddleware(_ interp.ExecHandlerFunc) interp.ExecHandlerFun
 			cmdName = strings.TrimPrefix(cmdName, "/usr/bin/")
 		}
 
+		if cmdName == "clear" {
+			_, _ = io.WriteString(hc.Stdout, "\x1b[2J\x1b[H")
+			return nil
+		}
+
 		envMap := extractEnviron(hc.Env)
 		historySnapshot := make([]string, len(s.history))
 		copy(historySnapshot, s.history)
@@ -775,7 +790,7 @@ func (s *Session) runSafeType(ctx context.Context, hc interp.HandlerContext, nam
 			_, _ = fmt.Fprintf(hc.Stdout, "%s is a shell builtin\n", name)
 			continue
 		}
-		if _, ok := coreutils.DispatchBuiltin(ctx, probe, name, []string{"--"}); ok || name == "kill" {
+		if _, ok := coreutils.DispatchBuiltin(ctx, probe, name, []string{"--"}); ok || name == "kill" || name == "clear" {
 			_, _ = fmt.Fprintf(hc.Stdout, "/bin/%s\n", name)
 			continue
 		}
@@ -1102,12 +1117,17 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 var errInterruptLine = errors.New("interrupt line")
 
 // terminalLineReader buffers input with bufio.Reader while supporting LF, CR
-// (sent by xterm.js on Enter), CRLF without double-firing, Backspace, Ctrl-C,
-// Ctrl-D, basic CSI escape sequence skipping, and optional terminal echo.
+// (sent by xterm.js on Enter), CRLF without double-firing, UTF-8 rune-safe
+// cursor movement (Left/Right/Home/End/Ctrl-A/Ctrl-E), mid-line insertion,
+// Backspace, Delete, Ctrl-C, Ctrl-D, Ctrl-L screen clear, Up/Down history
+// navigation with draft preservation, and optional terminal echo.
 type terminalLineReader struct {
 	br        *bufio.Reader
 	echo      io.Writer
-	buf       []byte
+	historyFn func() []string
+	promptFn  func() string
+	buf       []rune
+	cursor    int
 	lastWasCR bool
 }
 
@@ -1123,15 +1143,23 @@ func newTerminalLineReader(r io.Reader, echo io.Writer) *terminalLineReader {
 }
 
 func (r *terminalLineReader) ReadLine() (string, error) {
+	var histSnap []string
+	if r.historyFn != nil {
+		histSnap = r.historyFn()
+	}
+	histIdx := len(histSnap)
+	var draft []rune
+
 	for {
-		b, err := r.br.ReadByte()
+		rn, _, err := r.br.ReadRune()
 		if err != nil {
 			s := string(r.buf)
 			r.buf = r.buf[:0]
+			r.cursor = 0
 			return s, err
 		}
 
-		if b == '\n' {
+		if rn == '\n' {
 			if r.lastWasCR && len(r.buf) == 0 {
 				r.lastWasCR = false
 				continue
@@ -1142,12 +1170,13 @@ func (r *terminalLineReader) ReadLine() (string, error) {
 			}
 			line := string(r.buf)
 			r.buf = r.buf[:0]
+			r.cursor = 0
 			return line, nil
 		}
 
 		r.lastWasCR = false
 
-		switch b {
+		switch rn {
 		case '\r':
 			r.lastWasCR = true
 			if r.echo != nil {
@@ -1155,10 +1184,15 @@ func (r *terminalLineReader) ReadLine() (string, error) {
 			}
 			line := string(r.buf)
 			r.buf = r.buf[:0]
+			r.cursor = 0
 			return line, nil
+
+		case 0x01: // Ctrl-A (Home)
+			r.moveHome()
 
 		case 0x03: // Ctrl-C
 			r.buf = r.buf[:0]
+			r.cursor = 0
 			if r.echo != nil {
 				_, _ = io.WriteString(r.echo, "^C\n")
 			}
@@ -1172,54 +1206,261 @@ func (r *terminalLineReader) ReadLine() (string, error) {
 				return "", io.EOF
 			}
 
-		case 0x7f, 0x08: // Backspace / DEL
-			if len(r.buf) > 0 {
-				// Pop one UTF-8 rune cleanly.
-				i := len(r.buf) - 1
-				for i > 0 && (r.buf[i]&0xC0) == 0x80 {
-					i--
-				}
-				r.buf = r.buf[:i]
-				if r.echo != nil {
-					_, _ = io.WriteString(r.echo, "\b \b")
-				}
-			}
+		case 0x05: // Ctrl-E (End)
+			r.moveEnd()
 
-		case 0x1b: // ANSI escape sequence (e.g. arrow keys): consume CSI sequence without corrupting command line.
-			r.skipEscapeSequence()
+		case 0x0c: // Ctrl-L (clear screen + redraw prompt and current line)
+			r.clearAndRedraw()
+
+		case 0x7f, 0x08: // Backspace / DEL
+			r.backspace()
+
+		case 0x1b: // ANSI escape sequence (arrows, Home, End, Delete, etc.)
+			r.handleEscapeSequence(histSnap, &histIdx, &draft)
 
 		default:
-			if b >= 0x20 || b == '\t' {
-				r.buf = append(r.buf, b)
-				if r.echo != nil {
-					var echoBuf bytes.Buffer
-					echoBuf.WriteByte(b)
-					_, _ = r.echo.Write(echoBuf.Bytes())
-				}
+			if rn >= 0x20 || rn == '\t' {
+				r.insertRune(rn)
 			}
 		}
 	}
 }
 
-func (r *terminalLineReader) skipEscapeSequence() {
-	if r.br.Buffered() == 0 {
+func (r *terminalLineReader) insertRune(rn rune) {
+	if r.cursor == len(r.buf) {
+		r.buf = append(r.buf, rn)
+		r.cursor++
+		if r.echo != nil {
+			_, _ = io.WriteString(r.echo, string(rn))
+		}
 		return
 	}
-	next, err := r.br.Peek(1)
+	r.buf = append(r.buf, 0)
+	copy(r.buf[r.cursor+1:], r.buf[r.cursor:])
+	r.buf[r.cursor] = rn
+	r.cursor++
+	if r.echo != nil {
+		tailLen := len(r.buf) - r.cursor
+		var sb strings.Builder
+		sb.WriteString(string(r.buf[r.cursor-1:]))
+		if tailLen > 0 {
+			fmt.Fprintf(&sb, "\x1b[%dD", tailLen)
+		}
+		_, _ = io.WriteString(r.echo, sb.String())
+	}
+}
+
+func (r *terminalLineReader) backspace() {
+	if r.cursor == 0 {
+		return
+	}
+	if r.cursor == len(r.buf) {
+		r.buf = r.buf[:len(r.buf)-1]
+		r.cursor--
+		if r.echo != nil {
+			_, _ = io.WriteString(r.echo, "\b \b")
+		}
+		return
+	}
+	copy(r.buf[r.cursor-1:], r.buf[r.cursor:])
+	r.buf = r.buf[:len(r.buf)-1]
+	r.cursor--
+	if r.echo != nil {
+		tail := r.buf[r.cursor:]
+		var sb strings.Builder
+		sb.WriteByte('\b')
+		sb.WriteString(string(tail))
+		sb.WriteString("\x1b[K")
+		if len(tail) > 0 {
+			fmt.Fprintf(&sb, "\x1b[%dD", len(tail))
+		}
+		_, _ = io.WriteString(r.echo, sb.String())
+	}
+}
+
+func (r *terminalLineReader) deleteAtCursor() {
+	if r.cursor >= len(r.buf) {
+		return
+	}
+	copy(r.buf[r.cursor:], r.buf[r.cursor+1:])
+	r.buf = r.buf[:len(r.buf)-1]
+	if r.echo != nil {
+		tail := r.buf[r.cursor:]
+		var sb strings.Builder
+		sb.WriteString(string(tail))
+		sb.WriteString("\x1b[K")
+		if len(tail) > 0 {
+			fmt.Fprintf(&sb, "\x1b[%dD", len(tail))
+		}
+		_, _ = io.WriteString(r.echo, sb.String())
+	}
+}
+
+func (r *terminalLineReader) moveLeft() {
+	if r.cursor == 0 {
+		return
+	}
+	r.cursor--
+	if r.echo != nil {
+		_, _ = io.WriteString(r.echo, "\x1b[D")
+	}
+}
+
+func (r *terminalLineReader) moveRight() {
+	if r.cursor >= len(r.buf) {
+		return
+	}
+	r.cursor++
+	if r.echo != nil {
+		_, _ = io.WriteString(r.echo, "\x1b[C")
+	}
+}
+
+func (r *terminalLineReader) moveHome() {
+	if r.cursor == 0 {
+		return
+	}
+	n := r.cursor
+	r.cursor = 0
+	if r.echo != nil {
+		_, _ = fmt.Fprintf(r.echo, "\x1b[%dD", n)
+	}
+}
+
+func (r *terminalLineReader) moveEnd() {
+	if r.cursor >= len(r.buf) {
+		return
+	}
+	n := len(r.buf) - r.cursor
+	r.cursor = len(r.buf)
+	if r.echo != nil {
+		_, _ = fmt.Fprintf(r.echo, "\x1b[%dC", n)
+	}
+}
+
+func (r *terminalLineReader) clearAndRedraw() {
+	if r.echo == nil {
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("\x1b[2J\x1b[H")
+	if r.promptFn != nil {
+		sb.WriteString(r.promptFn())
+	}
+	sb.WriteString(string(r.buf))
+	if rem := len(r.buf) - r.cursor; rem > 0 {
+		fmt.Fprintf(&sb, "\x1b[%dD", rem)
+	}
+	_, _ = io.WriteString(r.echo, sb.String())
+}
+
+func (r *terminalLineReader) replaceLine(next []rune) {
+	oldCursor := r.cursor
+	r.buf = append(r.buf[:0], next...)
+	r.cursor = len(r.buf)
+	if r.echo == nil {
+		return
+	}
+	var sb strings.Builder
+	if oldCursor > 0 {
+		fmt.Fprintf(&sb, "\x1b[%dD", oldCursor)
+	}
+	sb.WriteString("\x1b[K")
+	sb.WriteString(string(r.buf))
+	_, _ = io.WriteString(r.echo, sb.String())
+}
+
+func (r *terminalLineReader) historyUp(histSnap []string, histIdx *int, draft *[]rune) {
+	if len(histSnap) == 0 || *histIdx <= 0 {
+		return
+	}
+	if *histIdx == len(histSnap) {
+		*draft = append((*draft)[:0], r.buf...)
+	}
+	*histIdx--
+	r.replaceLine([]rune(histSnap[*histIdx]))
+}
+
+func (r *terminalLineReader) historyDown(histSnap []string, histIdx *int, draft *[]rune) {
+	if *histIdx >= len(histSnap) {
+		return
+	}
+	*histIdx++
+	if *histIdx == len(histSnap) {
+		r.replaceLine(*draft)
+		return
+	}
+	r.replaceLine([]rune(histSnap[*histIdx]))
+}
+
+func (r *terminalLineReader) handleEscapeSequence(histSnap []string, histIdx *int, draft *[]rune) {
+	b, err := r.br.ReadByte()
 	if err != nil {
 		return
 	}
-	if next[0] != '[' && next[0] != 'O' {
-		return
-	}
-	_, _ = r.br.ReadByte()
-	for r.br.Buffered() > 0 {
+	switch b {
+	case '[': // CSI sequence: ESC [ <params> <final 0x40..0x7e>
+		var params [16]byte
+		plen := 0
+		for {
+			c, err := r.br.ReadByte()
+			if err != nil {
+				return
+			}
+			if c >= 0x40 && c <= 0x7e {
+				p := string(params[:plen])
+				switch {
+				case p == "" && c == 'A':
+					r.historyUp(histSnap, histIdx, draft)
+				case p == "" && c == 'B':
+					r.historyDown(histSnap, histIdx, draft)
+				case p == "" && c == 'C':
+					r.moveRight()
+				case p == "" && c == 'D':
+					r.moveLeft()
+				case p == "" && c == 'H', p == "1" && c == '~':
+					r.moveHome()
+				case p == "" && c == 'F', p == "4" && c == '~':
+					r.moveEnd()
+				case p == "3" && c == '~':
+					r.deleteAtCursor()
+				}
+				return
+			}
+			if c >= 0x20 && c <= 0x3f {
+				if plen < len(params) {
+					params[plen] = c
+					plen++
+				}
+				continue
+			}
+			// Unexpected control byte inside CSI: unread it so Ctrl-C/Enter isn't lost.
+			_ = r.br.UnreadByte()
+			return
+		}
+
+	case 'O': // SS3 sequence: ESC O <cmd>
 		c, err := r.br.ReadByte()
 		if err != nil {
 			return
 		}
-		if c >= 0x40 && c <= 0x7e {
-			return
+		switch c {
+		case 'A':
+			r.historyUp(histSnap, histIdx, draft)
+		case 'B':
+			r.historyDown(histSnap, histIdx, draft)
+		case 'C':
+			r.moveRight()
+		case 'D':
+			r.moveLeft()
+		case 'H':
+			r.moveHome()
+		case 'F':
+			r.moveEnd()
 		}
+
+	default:
+		// Standalone ESC followed by another key: unread so the next key isn't lost.
+		_ = r.br.UnreadByte()
 	}
 }

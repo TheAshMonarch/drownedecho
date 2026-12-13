@@ -1014,3 +1014,246 @@ files:
 		t.Fatalf("stdout = %q, want READABLE", stdout.String())
 	}
 }
+
+func TestClearCommandAndType(t *testing.T) {
+	sess := newAct1Session(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		cmd        string
+		wantStdout string
+	}{
+		{
+			name:       "clear outputs ANSI clear screen and home",
+			cmd:        "clear",
+			wantStdout: "\x1b[2J\x1b[H",
+		},
+		{
+			name:       "absolute /bin/clear works",
+			cmd:        "/bin/clear",
+			wantStdout: "\x1b[2J\x1b[H",
+		},
+		{
+			name:       "clear works in pipeline",
+			cmd:        "clear | wc -c",
+			wantStdout: "7\n",
+		},
+		{
+			name:       "type clear reports /bin/clear",
+			cmd:        "type clear",
+			wantStdout: "/bin/clear\n",
+		},
+		{
+			name:       "command -v clear reports /bin/clear",
+			cmd:        "command -v clear",
+			wantStdout: "/bin/clear\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			exited, err := sess.Exec(ctx, tc.cmd, &stdout, &stderr)
+			if err != nil || exited {
+				t.Fatalf("Exec(%q) exited=%v err=%v stderr=%q", tc.cmd, exited, err, stderr.String())
+			}
+			if stdout.String() != tc.wantStdout {
+				t.Fatalf("Exec(%q) stdout = %q, want %q", tc.cmd, stdout.String(), tc.wantStdout)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("Exec(%q) unexpected stderr = %q", tc.cmd, stderr.String())
+			}
+		})
+	}
+}
+
+func TestTerminalLineReaderErgonomics(t *testing.T) {
+	const testPrompt = "investigator@abyssal:~$ "
+
+	cases := []struct {
+		name           string
+		history        []string
+		input          string
+		wantLine       string
+		wantEchoSubstr []string
+	}{
+		{
+			name:           "Ctrl+L clears screen, redraws prompt+buffer, preserves mid-line cursor",
+			input:          "echo hi\x1b[D\x1b[D\x0cworld \r",
+			wantLine:       "echo world hi",
+			wantEchoSubstr: []string{"\x1b[2J\x1b[H" + testPrompt + "echo hi\x1b[2D"},
+		},
+		{
+			name:           "Up/Down history navigation preserves draft and clamps bounds",
+			history:        []string{"pwd", "ls -la", "whoami"},
+			input:          "draft\x1b[A\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x1b[B\x1b[B\r",
+			wantLine:       "draft",
+			wantEchoSubstr: []string{"\x1b[5D\x1b[Kwhoami", "\x1b[Kpwd", "\x1b[Kdraft"},
+		},
+		{
+			name:     "Up/Down history navigation with SS3 sequences recalls oldest entry",
+			history:  []string{"first cmd", "second cmd"},
+			input:    "\x1bOA\x1bOA\x1bOA\r",
+			wantLine: "first cmd",
+		},
+		{
+			name:     "Up/Down on empty history is a no-op",
+			history:  nil,
+			input:    "hello\x1b[A\x1b[B\r",
+			wantLine: "hello",
+		},
+		{
+			name:           "Left/Right mid-line insertion",
+			input:          "echo ad\x1b[Db\x1bOD\x1b[Cc\r",
+			wantLine:       "echo abcd",
+			wantEchoSubstr: []string{"bd\x1b[1D", "cd\x1b[1D"},
+		},
+		{
+			name:           "mid-line Backspace and Delete",
+			input:          "abXYcd\x1b[D\x1b[D\x7f\x1b[D\x1b[3~\r",
+			wantLine:       "abcd",
+			wantEchoSubstr: []string{"\bcd\x1b[K\x1b[2D", "cd\x1b[K\x1b[2D"},
+		},
+		{
+			name:     "Delete at end of line is a no-op",
+			input:    "abc\x1b[3~\r",
+			wantLine: "abc",
+		},
+		{
+			name:     "Home and End via Ctrl+A and Ctrl+E",
+			input:    "world\x01hello \x05!\r",
+			wantLine: "hello world!",
+			wantEchoSubstr: []string{
+				"\x1b[5D",
+				"\x1b[5C",
+			},
+		},
+		{
+			name:     "Home and End via CSI H/F",
+			input:    "mid\x1b[Hpre-\x1b[F-post\r",
+			wantLine: "pre-mid-post",
+		},
+		{
+			name:     "Home and End via SS3 OH/OF and CSI 1~/4~",
+			input:    "core\x1bOH[\x1bOF]\x1b[1~<\x1b[4~>\r",
+			wantLine: "<[core]>",
+		},
+		{
+			name:     "UTF-8 rune-safe Left, Right, Backspace, Delete, and mid-line insert",
+			input:    "héllo\x1b[D\x1b[D\x1b[D\x7f\x1b[C\x1b[3~λ\r",
+			wantLine: "hlλo",
+		},
+		{
+			name:     "standalone ESC does not swallow following character",
+			input:    "ab\x1bc\r",
+			wantLine: "abc",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" (echo)", func(t *testing.T) {
+			var echo bytes.Buffer
+			r := newTerminalLineReader(strings.NewReader(tc.input), &echo)
+			r.promptFn = func() string { return testPrompt }
+			r.historyFn = func() []string { return tc.history }
+
+			got, err := r.ReadLine()
+			if err != nil {
+				t.Fatalf("ReadLine() err = %v, want nil", err)
+			}
+			if got != tc.wantLine {
+				t.Fatalf("ReadLine() = %q, want %q", got, tc.wantLine)
+			}
+			for _, sub := range tc.wantEchoSubstr {
+				if !strings.Contains(echo.String(), sub) {
+					t.Fatalf("echo = %q, missing substring %q", echo.String(), sub)
+				}
+			}
+		})
+
+		t.Run(tc.name+" (no-echo)", func(t *testing.T) {
+			r := newTerminalLineReader(strings.NewReader(tc.input), nil)
+			r.promptFn = func() string { return testPrompt }
+			r.historyFn = func() []string { return tc.history }
+
+			got, err := r.ReadLine()
+			if err != nil {
+				t.Fatalf("ReadLine() err = %v, want nil", err)
+			}
+			if got != tc.wantLine {
+				t.Fatalf("ReadLine() = %q, want %q", got, tc.wantLine)
+			}
+		})
+	}
+
+	t.Run("standalone ESC followed by EOF does not hang", func(t *testing.T) {
+		r := newLineReader(strings.NewReader("abc\x1b"))
+		got, err := r.ReadLine()
+		if !errors.Is(err, io.EOF) || got != "abc" {
+			t.Fatalf("ReadLine() = %q, %v; want %q, io.EOF", got, err, "abc")
+		}
+	})
+}
+
+func TestSessionStreamHistoryRecallAndSplitEscapePackets(t *testing.T) {
+	base := loadAct1Base(t)
+	runner := NewWorldSessionRunner(base)
+	runner.Echo = true
+
+	inR, inW := io.Pipe()
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- runner.Run(context.Background(), "ergonomics-sess", inR, &out, nil)
+	}()
+
+	waitFor := func(sub string) {
+		t.Helper()
+		for i := 0; i < 100; i++ {
+			if strings.Contains(out.String(), sub) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in %q", sub, out.String())
+	}
+
+	waitFor("investigator@abyssal-relay-01:~$ ")
+
+	// Run a first command so it enters history.
+	_, _ = io.WriteString(inW, "echo FIRST_CMD\r")
+	waitFor("FIRST_CMD\n")
+
+	// Send Up arrow split across 3 separate packets to verify streaming escape handling, then Enter.
+	for _, chunk := range []string{"\x1b", "[", "A", "\r"} {
+		_, _ = io.WriteString(inW, chunk)
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Expect FIRST_CMD to execute a second time.
+	for i := 0; i < 100; i++ {
+		if strings.Count(out.String(), "FIRST_CMD") >= 4 {
+			// Echoed twice + printed twice = 4 occurrences.
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Count(out.String(), "FIRST_CMD") < 4 {
+		t.Fatalf("expected recalled history command to execute again; output=%q", out.String())
+	}
+
+	// Send Ctrl+L with partial input, then finish typing `clear` and exit.
+	_, _ = io.WriteString(inW, "cle\x0car\r")
+	waitFor("\x1b[2J\x1b[H")
+	_, _ = io.WriteString(inW, "exit\r")
+	_ = inW.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not exit cleanly")
+	}
+}

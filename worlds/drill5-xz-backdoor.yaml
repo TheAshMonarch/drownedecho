@@ -1,0 +1,376 @@
+world:
+  id: drill5-xz-backdoor
+  title: "Drill 5: XZ Utils Supply-Chain Backdoor (CVE-2024-3094)"
+  act: 5
+  difficulty: advanced
+  category: Threat Hunting / DFIR
+  estimated_minutes: 25
+  hostname: build-relay-05
+  default_user: analyst
+  default_uid: 1000
+  default_gid: 1000
+  home_dir: /home/analyst
+  boot_time: 2024-03-29T00:00:00Z
+  motd: |
+    ================================================================
+      BUILD-RELAY-05 — SUPPLY-CHAIN THREAT HUNTING DRILL
+      SSH authentication latency spike and anomalous egress detected.
+    ================================================================
+    Read ~/README.txt and correlate /var/log/auth.log with /var/log/dpkg.log.
+  brief: >-
+    THREAT HUNT — After a routine package build on build-relay-05, SSH logins
+    spiked by ~500ms and an unrecognized outbound HTTPS session appeared.
+    Correlate authentication logs, dpkg history, shared library timestamps, and
+    the build tree under /opt/build to identify the tampered library, disguised
+    binary test fixture, trigger fingerprint, and C2 endpoint, then terminate
+    the masquerading helper process.
+  env:
+    PATH: /bin:/usr/bin
+    HOME: /home/analyst
+    USER: analyst
+    SHELL: /bin/sh
+    TERM: xterm-256color
+  hints:
+    - level: 1
+      title: Correlate SSH latency with package updates and library timestamps
+      body: "Check `/var/log/auth.log` for latency warnings and compare timestamps with `/var/log/dpkg.log`, then inspect shared libraries in `/usr/lib/x86_64-linux-gnu` using `ls -la` or `stat`."
+    - level: 2
+      title: Trace the build macro to the disguised binary fixture
+      body: "Inspect M4 build scripts under `/opt/build/xz-5.6.1/m4/` to find which test archive is referenced, then run `strings` (and `base64 -d` or `xxd`) on that fixture file."
+    - level: 3
+      title: Locate the masquerading process and outbound HTTPS C2
+      body: "Use `ps` and `ss -tunap` to identify the rogue helper process connecting out on port 443, and terminate only that PID with `kill <pid>`."
+  report_fields:
+    - id: tampered_library
+      label: Tampered shared library
+      placeholder: "e.g. /usr/lib/x86_64-linux-gnu/libexample.so.1"
+    - id: fixture_path
+      label: Disguised test fixture path
+      placeholder: "e.g. /opt/build/.../tests/files/fixture.xz"
+    - id: trigger_fingerprint
+      label: Trigger fingerprint
+      placeholder: "e.g. XZ-XXXX-HOOK-0000"
+    - id: c2_endpoint
+      label: Outbound C2 endpoint
+      placeholder: "e.g. 192.0.2.10:443"
+  evaluation:
+    iocs:
+      - field_id: tampered_library
+        label: Tampered shared library
+        match_mode: case_insensitive
+        expected:
+          - "/usr/lib/x86_64-linux-gnu/liblzma.so.5.6.1"
+          - "liblzma.so.5.6.1"
+      - field_id: fixture_path
+        label: Disguised test fixture path
+        match_mode: case_insensitive
+        expected:
+          - "/opt/build/xz-5.6.1/tests/files/bad-3-corrupt_lzma2.xz"
+          - "bad-3-corrupt_lzma2.xz"
+      - field_id: trigger_fingerprint
+        label: Trigger fingerprint
+        match_mode: case_insensitive
+        expected: ["XZ-ED448-HOOK-9F2A"]
+      - field_id: c2_endpoint
+        label: Outbound C2 endpoint
+        expected:
+          - "192.0.2.91:443"
+          - "192.0.2.91"
+    required_killed_pids: [739]
+    protected_pids: [1, 108, 155, 501]
+
+processes:
+  - pid: 1
+    ppid: 0
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2024-03-29T00:00:00Z
+    command: "/sbin/init"
+    protected: true
+  - pid: 108
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2024-03-29T00:00:03Z
+    command: "/usr/sbin/cron -f"
+    protected: true
+  - pid: 155
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: Ss
+    start_time: 2024-03-29T00:00:06Z
+    command: "/usr/sbin/sshd -D"
+    protected: true
+  - pid: 739
+    ppid: 1
+    uid: 0
+    user: root
+    tty: "?"
+    state: S
+    start_time: 2024-03-29T02:47:24Z
+    command: "/usr/lib/systemd/.lzma-helper --stealth"
+    protected: false
+  - pid: 501
+    ppid: 155
+    uid: 1000
+    user: analyst
+    tty: pts/0
+    state: Ss
+    start_time: 2024-03-29T03:15:00Z
+    command: "-sh"
+    protected: true
+
+sockets:
+  - pid: 155
+    proto: tcp
+    program: sshd
+    state: LISTEN
+    local_addr: "0.0.0.0:22"
+    remote_addr: ""
+  - pid: 739
+    proto: tcp
+    program: .lzma-helper
+    state: ESTABLISHED
+    local_addr: "10.88.5.12:46892"
+    remote_addr: "192.0.2.91:443"
+
+files:
+  - path: /
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+  - path: /etc
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+  - path: /etc/hostname
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+    content: |
+      build-relay-05
+  - path: /etc/passwd
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+    content: |
+      root:x:0:0:root:/root:/bin/sh
+      syslog:x:101:103::/home/syslog:/bin/false
+      analyst:x:1000:1000:Threat Hunter:/home/analyst:/bin/sh
+      builder:x:1005:1005:CI Package Builder:/opt/build:/bin/sh
+      nobody:x:65534:65534:nobody:/nonexistent:/bin/false
+  - path: /etc/group
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+    content: |
+      root:x:0:
+      adm:x:4:syslog,analyst
+      analyst:x:1000:
+      builder:x:1005:
+  - path: /home
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+  - path: /home/analyst
+    type: dir
+    mode: "0750"
+    uid: 1000
+    gid: 1000
+    mtime: 2024-03-29T03:15:00Z
+  - path: /home/analyst/README.txt
+    type: file
+    mode: "0644"
+    uid: 1000
+    gid: 1000
+    mtime: 2024-03-29T03:15:00Z
+    content: |
+      THREAT HUNT BRIEF — BUILD-RELAY-05 (CVE-2024-3094)
+      1. Review /var/log/auth.log for SSH verification latency spikes and
+         correlate with /var/log/dpkg.log.
+      2. Compare file timestamps (stat / ls -la) in /usr/lib/x86_64-linux-gnu
+         to identify the modified shared library.
+      3. Inspect /opt/build/xz-5.6.1/m4/build-to-host.m4 and examine the
+         referenced binary fixture with strings, xxd, and base64 -d.
+      4. Check ps and ss -tunap to identify the outbound C2 endpoint and
+         terminate the masquerading helper process.
+  - path: /var
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+  - path: /var/log
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T03:15:00Z
+  - path: /var/log/auth.log
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    mtime: 2024-03-29T03:15:00Z
+    content: |
+      2024-03-29T02:10:04Z build-relay-05 sshd[155]: Accepted publickey for builder from 10.88.5.4 port 41102 ssh2 (auth_ms=14)
+      2024-03-29T02:30:11Z build-relay-05 sshd[155]: Accepted publickey for builder from 10.88.5.4 port 41290 ssh2 (auth_ms=16)
+      2024-03-29T02:48:02Z build-relay-05 sshd[155]: Slow RSA_public_decrypt verification detected: auth_ms=524 (libsystemd -> liblzma)
+      2024-03-29T02:48:03Z build-relay-05 sshd[155]: Accepted publickey for builder from 10.88.5.4 port 41811 ssh2 (auth_ms=524)
+      2024-03-29T03:01:44Z build-relay-05 sshd[155]: Slow RSA_public_decrypt verification detected: auth_ms=518 (libsystemd -> liblzma)
+      2024-03-29T03:15:00Z build-relay-05 sshd[501]: Accepted publickey for analyst from 10.88.5.2 port 49001 ssh2 (auth_ms=512)
+  - path: /var/log/dpkg.log
+    type: file
+    mode: "0640"
+    uid: 0
+    gid: 4
+    mtime: 2024-03-29T02:47:20Z
+    content: |
+      2024-02-14 10:12:00 status installed zlib1g:amd64 1:1.3.dfsg-3.1
+      2024-02-14 10:12:00 status installed libssl3t64:amd64 3.1.5-1.1
+      2024-03-29 02:47:17 upgrade liblzma5:amd64 5.4.5-0.3 5.6.1-1
+      2024-03-29 02:47:19 status unpacked liblzma5:amd64 5.6.1-1
+      2024-03-29 02:47:20 status installed liblzma5:amd64 5.6.1-1
+  - path: /usr
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-02-14T10:12:00Z
+  - path: /usr/lib
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-02-14T10:12:00Z
+  - path: /usr/lib/x86_64-linux-gnu
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T02:47:19Z
+  - path: /usr/lib/x86_64-linux-gnu/libz.so.1.3
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-02-14T10:12:00Z
+    content: |
+      ELF_SIM_SHARED_OBJECT libz.so.1.3 build=2024-02-14
+  - path: /usr/lib/x86_64-linux-gnu/libssl.so.3
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-02-14T10:12:00Z
+    content: |
+      ELF_SIM_SHARED_OBJECT libssl.so.3 build=2024-02-14
+  - path: /usr/lib/x86_64-linux-gnu/libcrypto.so.3
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-02-14T10:12:00Z
+    content: |
+      ELF_SIM_SHARED_OBJECT libcrypto.so.3 build=2024-02-14
+  - path: /usr/lib/x86_64-linux-gnu/liblzma.so.5.6.1
+    type: file
+    mode: "0644"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T02:47:19Z
+    content: |
+      ELF_SIM_SHARED_OBJECT liblzma.so.5.6.1 build=2024-03-29 ifunc_resolver=crc64_resolve_hook
+  - path: /usr/lib/systemd
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T02:47:24Z
+  - path: /usr/lib/systemd/.lzma-helper
+    type: file
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T02:47:24Z
+    content: |
+      #!/bin/sh
+      # Simulated masquerading helper artifact (training only)
+      RELAY_ENDPOINT="192.0.2.91:443"
+      echo "stealth telemetry -> ${RELAY_ENDPOINT}" >/dev/null
+  - path: /opt
+    type: dir
+    mode: "0755"
+    uid: 0
+    gid: 0
+    mtime: 2024-03-29T00:00:00Z
+  - path: /opt/build
+    type: dir
+    mode: "0755"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+  - path: /opt/build/xz-5.6.1
+    type: dir
+    mode: "0755"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+  - path: /opt/build/xz-5.6.1/m4
+    type: dir
+    mode: "0755"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+  - path: /opt/build/xz-5.6.1/m4/build-to-host.m4
+    type: file
+    mode: "0644"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+    content: |
+      # build-to-host.m4 (simulated build macro excerpt)
+      # Normal path conversion macros omitted for brevity.
+      # ANOMALOUS STAGE INJECTION HOOK (simulated training artifact):
+      #   gl_am_configmake=`grep -aErls "bad-3-corrupt_lzma2.xz" $srcdir/tests/files`
+      #   # Extracts simulated object metadata into liblzma.so.5.6.1 during dpkg-buildpackage
+      AC_DEFUN([gl_BUILD_TO_HOST], [
+        gl_final_srcdir="$srcdir/tests/files/bad-3-corrupt_lzma2.xz"
+      ])
+  - path: /opt/build/xz-5.6.1/tests
+    type: dir
+    mode: "0755"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+  - path: /opt/build/xz-5.6.1/tests/files
+    type: dir
+    mode: "0755"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+  - path: /opt/build/xz-5.6.1/tests/files/bad-3-corrupt_lzma2.xz
+    type: file
+    mode: "0644"
+    uid: 1005
+    gid: 1005
+    mtime: 2024-03-29T02:45:00Z
+    content_base64: "/Td6WFoAAATm1rRGAgAhARYAAAB0L+WjAQAfiwgA3q2+7wAAWFpfVEVTVF9GSVhUVVJFX0hFQURFUgAAVFJJR0dFUl9GSU5HRVJQUklOVF9CNjQ9V0ZvdFJVUTBORGd0U0U5UFN5MDVSakpCQ2c9PQAASE9PS19UQVJHRVQ9bGlibHptYS5zby41LjYuMQAAAAAAAARZWg=="

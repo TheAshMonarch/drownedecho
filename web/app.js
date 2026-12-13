@@ -24,7 +24,8 @@
     convertEol: true,
     scrollback: 3000,
     fontFamily: 'IBM Plex Mono, monospace',
-    fontSize: 14,
+    fontSize: 16,
+    lineHeight: 1.25,
     theme: {
       background: '#07141a',
       foreground: '#c0d9d6',
