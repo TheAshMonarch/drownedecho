@@ -3,6 +3,11 @@ services:
     name: echoes-of-the-drowned
     runtime: go
     plan: free
+    envVars:
+      - key: GO_VERSION
+        value: "1.27.5"
+      - key: GOTOOLCHAIN
+        value: auto
     buildCommand: go build -o bin/server ./cmd/server
     startCommand: ./bin/server -addr ":${PORT:-8080}" -worlds worlds -web web
     healthCheckPath: /api/scenarios

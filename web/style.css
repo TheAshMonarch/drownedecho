@@ -10,8 +10,11 @@ body.console-hidden .workspace{grid-template-columns:minmax(0,1fr) 0}body.consol
 @media(max-width:560px){header{align-items:flex-start;flex-direction:column;padding:12px 14px}.top-controls{width:100%;justify-content:flex-start}.top-controls select{flex:1;max-width:none}.top-controls button{padding:8px 10px;font-size:11.5px}#terminal{min-height:48vh}footer{padding:0 10px;font-size:10px}footer span:last-child{display:none}.scenario-meta{gap:4px}.scenario-meta>div{padding:7px 5px}}
 
 /* ---- Case-file drawer ---- */
-.top-controls .open-incidents{color:var(--amber);border-color:#5a4c2c;background:#1c1a12;letter-spacing:.04em}
+.top-controls .open-incidents{display:inline-flex;align-items:center;gap:7px;color:var(--amber);border-color:#5a4c2c;background:#1c1a12;letter-spacing:.04em}
 .top-controls .open-incidents:hover{color:#f0d48f;border-color:var(--amber)}
+.incidents-progress{font-size:11px;font-weight:600;letter-spacing:.06em;padding:1px 6px;border-radius:3px;background:#2a2414;border:1px solid #6b5932;color:#ecd189;font-variant-numeric:tabular-nums}
+.incidents-progress.all-solved{background:#0d2e35;border-color:#67e1d177;color:var(--cyan)}
+.incidents-progress[hidden]{display:none}
 .drawer-backdrop{position:fixed;inset:0;z-index:40;background:rgba(2,8,11,.62);backdrop-filter:blur(2px);opacity:0;transition:opacity 280ms ease}
 .drawer-backdrop.open{opacity:1}
 .drawer-backdrop[hidden]{display:none}
@@ -53,5 +56,35 @@ body.console-hidden .workspace{grid-template-columns:minmax(0,1fr) 0}body.consol
 .drawer-btn:hover,.drawer-btn:focus-visible{border-color:var(--cyan);color:var(--cyan);outline:none}
 .drawer-btn.primary{flex:1.6;color:#06131a;background:var(--cyan);border-color:var(--cyan);font-weight:600}
 .drawer-btn.primary:hover,.drawer-btn.primary:focus-visible{background:#8ff0e3;color:#06131a}
-@media(max-width:560px){.folder-body{padding:16px 14px 20px}.drawer-actions{flex-direction:column-reverse}.drawer-btn.primary{flex:1}}
-@media(prefers-reduced-motion:reduce){.incident-drawer,.incident-drawer.open,.drawer-backdrop{transition:none}}
+/* ---- Mission timer, progress & scorecard ---- */
+.panel-status{display:flex;align-items:center;gap:10px}
+.mission-timer{font-size:12px;font-weight:600;letter-spacing:.08em;font-variant-numeric:tabular-nums;color:#d5e9e6;padding:3px 8px;border:1px solid #234951;border-radius:3px;background:#07161c}
+.mission-timer.paused{color:var(--muted);border-color:#19363d}
+.mission-timer.solved{color:var(--cyan);border-color:#67e1d177;background:#0c2c33}
+.drawer-progress{margin:0 0 14px;padding:10px 12px;border:1px solid #1b3b42;border-radius:4px;background:#0a1e25}
+.drawer-progress[hidden]{display:none}
+.drawer-progress-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:11px;letter-spacing:.12em;color:#9bb6b4;font-variant-numeric:tabular-nums}
+.drawer-progress.all-solved .drawer-progress-head{color:var(--cyan)}
+.drawer-progress-track{height:5px;border-radius:3px;background:#061318;border:1px solid #16333b;overflow:hidden}
+.drawer-progress-fill{height:100%;width:0;background:linear-gradient(90deg,#3fb8a8,var(--cyan));border-radius:2px;transition:width .25s ease}
+.card-stamps{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.solved-stamp{font-size:10.5px;font-weight:600;letter-spacing:.14em;color:#78d6a2;border:1px solid #78d6a277;background:#0c2620;border-radius:2px;padding:2px 7px}
+.incident-card.solved{border-left-color:#78d6a2}
+.incident-card.solved.active{border-left-color:var(--cyan)}
+.chip-solved{color:#78d6a2;border-color:#78d6a266;background:#0b221e}
+.chip-clean{color:var(--cyan);border-color:#67e1d166;background:#092329}
+.scorecard{margin:14px 0 16px;padding:13px;border:1px solid #1e434b;border-radius:4px;background:linear-gradient(180deg,#0c232a,#08181e)}
+.scorecard.passed-card{border-color:#2f6c6a}
+.scorecard-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:11px}
+.scorecard-stat{padding:7px 9px;border:1px solid #17373e;border-radius:3px;background:#07151b}
+.scorecard-stat span{display:block;font-size:10px;letter-spacing:.1em;color:#6c8b91;text-transform:uppercase;margin-bottom:3px}
+.scorecard-stat b{display:block;font-size:13px;color:#d5e9e6;font-variant-numeric:tabular-nums}
+.scorecard-grid{margin:0 0 12px;padding:8px 10px;border:1px solid #15323a;border-radius:3px;background:#061318;font-size:15px;letter-spacing:2px;line-height:1.4;word-break:break-all}
+.scorecard-actions{display:flex;gap:8px;flex-wrap:wrap}
+.scorecard-btn{flex:1;min-width:120px;padding:9px 10px;font-size:12px;letter-spacing:.04em;border:1px solid #285059;border-radius:4px;background:#0b252c;color:var(--white);cursor:pointer;text-align:center}
+.scorecard-btn:hover,.scorecard-btn:focus-visible{border-color:var(--cyan);color:var(--cyan);outline:none}
+.scorecard-btn.copied{border-color:#78d6a2;color:#78d6a2;background:#0c2620}
+.scorecard-btn.primary{background:var(--cyan);border-color:var(--cyan);color:#06131a;font-weight:600}
+.scorecard-btn.primary:hover,.scorecard-btn.primary:focus-visible{background:#8ff0e3;color:#06131a}
+@media(max-width:560px){.folder-body{padding:16px 14px 20px}.drawer-actions{flex-direction:column-reverse}.drawer-btn.primary{flex:1}.panel-status{gap:6px}.scorecard-actions{flex-direction:column}.scorecard-btn{min-width:0}}
+@media(prefers-reduced-motion:reduce){.incident-drawer,.incident-drawer.open,.drawer-backdrop,.drawer-progress-fill{transition:none}}

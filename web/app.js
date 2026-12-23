@@ -57,11 +57,192 @@
   let socket;
   let reconnectTimer;
   let manuallyClosed = false;
+  const hadScenarioParam = new URLSearchParams(location.search).has('scenario');
   let selectedScenario = new URLSearchParams(location.search).get('scenario') || '';
   let scenariosList = [];
   let sessionId = '';
   let scenarioData = null;
   let hintCount = 0;
+
+  // ---- Mission timer ----------------------------------------------------
+  const timerEl = $('#mission-timer');
+  let timerInterval = null;
+  let timerStartedAt = 0;
+  let timerAccumMs = 0;
+  let timerFrozen = false;
+  let timerPausedForIntro = !hadScenarioParam;
+
+  const formatTime = (totalSeconds) => {
+    const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const getElapsedSeconds = () => {
+    const runningMs = timerStartedAt ? (Date.now() - timerStartedAt) : 0;
+    return Math.max(0, Math.floor((timerAccumMs + runningMs) / 1000));
+  };
+
+  const updateTimerDisplay = () => {
+    if (!timerEl) return;
+    timerEl.textContent = formatTime(getElapsedSeconds());
+    timerEl.classList.toggle('solved', timerFrozen);
+    timerEl.classList.toggle('paused', !timerFrozen && !timerStartedAt);
+  };
+
+  const startTimer = () => {
+    if (timerFrozen) return;
+    if (!timerStartedAt) {
+      timerStartedAt = Date.now();
+    }
+    if (!timerInterval) {
+      timerInterval = setInterval(updateTimerDisplay, 500);
+    }
+    updateTimerDisplay();
+  };
+
+  const freezeTimer = () => {
+    if (!timerFrozen) {
+      if (timerStartedAt) {
+        timerAccumMs += Date.now() - timerStartedAt;
+        timerStartedAt = 0;
+      }
+      timerFrozen = true;
+      clearInterval(timerInterval);
+      timerInterval = null;
+      updateTimerDisplay();
+    }
+    return getElapsedSeconds();
+  };
+
+  const resetTimer = ({ start = true } = {}) => {
+    clearInterval(timerInterval);
+    timerInterval = null;
+    timerStartedAt = 0;
+    timerAccumMs = 0;
+    timerFrozen = false;
+    updateTimerDisplay();
+    if (start) {
+      startTimer();
+    }
+  };
+
+  // ---- Saved progress (localStorage) ------------------------------------
+  const PROGRESS_KEY = 'eotd_progress_v1';
+
+  const loadProgress = () => {
+    try {
+      const raw = localStorage.getItem(PROGRESS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const saveProgress = (map) => {
+    try {
+      localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    } catch {
+      // Ignore storage errors (private browsing / blocked storage)
+    }
+  };
+
+  let progressMap = loadProgress();
+
+  const updateProgressUI = () => {
+    const total = scenariosList.length;
+    const solved = scenariosList.filter((item) => progressMap[item.id]?.passed).length;
+    const allSolved = total > 0 && solved === total;
+
+    const badge = $('#incidents-progress');
+    if (badge) {
+      badge.hidden = total === 0;
+      badge.textContent = `${solved}/${total}`;
+      badge.classList.toggle('all-solved', allSolved);
+    }
+
+    const drawerProgress = $('#drawer-progress');
+    if (drawerProgress) {
+      drawerProgress.hidden = total === 0;
+      drawerProgress.classList.toggle('all-solved', allSolved);
+      const pct = total > 0 ? Math.round((solved / total) * 100) : 0;
+      const textEl = $('#drawer-progress-text');
+      const pctEl = $('#drawer-progress-pct');
+      const fillEl = $('#drawer-progress-fill');
+      if (textEl) textEl.textContent = `${solved} / ${total} INCIDENTS RESOLVED`;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (fillEl) fillEl.style.width = `${total > 0 ? (solved / total) * 100 : 0}%`;
+    }
+  };
+
+  const recordSolved = (scenarioId, { elapsedSec, score, maxScore, hintsUsed, collateralCount }) => {
+    if (!scenarioId) return;
+    const prev = progressMap[scenarioId];
+    const hasPrev = Boolean(prev && prev.passed && typeof prev.bestTimeSec === 'number');
+    const isFaster = !hasPrev || elapsedSec < prev.bestTimeSec;
+    const isTieBetterHints = hasPrev && elapsedSec === prev.bestTimeSec && hintsUsed < (prev.hintsUsed ?? Infinity);
+
+    const next = (isFaster || isTieBetterHints)
+      ? {
+          passed: true,
+          bestTimeSec: elapsedSec,
+          score,
+          maxScore,
+          hintsUsed,
+          collateralCount,
+          completedAt: new Date().toISOString(),
+        }
+      : {
+          ...prev,
+          passed: true,
+        };
+
+    progressMap = { ...progressMap, [scenarioId]: next };
+    saveProgress(progressMap);
+    updateProgressUI();
+    renderIncidentList();
+  };
+
+  const copyToClipboard = async (text) => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to textarea fallback
+      }
+    }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '-9999px';
+    area.style.left = '-9999px';
+    document.body.append(area);
+    area.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    area.remove();
+    return copied;
+  };
+
+  const findNextScenario = () => {
+    const others = scenariosList.filter((item) => item.id !== selectedScenario);
+    if (!others.length) return null;
+    const firstUnsolved = others.find((item) => !progressMap[item.id]?.passed);
+    if (firstUnsolved) return firstUnsolved;
+    const currentIdx = scenariosList.findIndex((item) => item.id === selectedScenario);
+    return currentIdx >= 0
+      ? scenariosList[(currentIdx + 1) % scenariosList.length]
+      : others[0];
+  };
 
   const sendResize = () => {
     if (socket?.readyState === WebSocket.OPEN && term.cols > 0 && term.rows > 0) {
@@ -131,6 +312,8 @@
     term.reset();
     sessionId = '';
     $('#debrief').replaceChildren();
+    timerPausedForIntro = false;
+    resetTimer({ start: true });
     manuallyClosed = false;
     connect();
     term.focus();
@@ -139,6 +322,7 @@
   const renderScenario = (scenario) => {
     scenarioData = scenario || {};
     hintCount = 0;
+    resetTimer({ start: !timerPausedForIntro });
     $('#scenario-meta').replaceChildren();
     [
       ['CATEGORY', scenarioData.category],
@@ -210,6 +394,7 @@
 
   const selectScenario = (id) => {
     selectedScenario = id;
+    timerPausedForIntro = false;
     const nextUrl = `${location.pathname}?scenario=${encodeURIComponent(selectedScenario)}`;
     history.replaceState(null, '', nextUrl);
     renderScenario(scenariosList.find((item) => item.id === selectedScenario));
@@ -238,6 +423,7 @@
   ].filter(Boolean);
 
   function renderIncidentList() {
+    updateProgressUI();
     const list = $('#incident-list');
     if (!list) return;
     list.replaceChildren();
@@ -250,13 +436,27 @@
       const card = el('button', 'incident-card');
       card.type = 'button';
       const active = scenario.id === selectedScenario;
+      const record = progressMap[scenario.id];
+      const solved = Boolean(record && record.passed);
       card.classList.toggle('active', active);
+      card.classList.toggle('solved', solved);
       const top = el('span', 'incident-card-top');
       top.append(el('span', 'case-no', `CASE ${String(index + 1).padStart(3, '0')}`));
-      if (active) top.append(el('span', 'active-stamp', 'ACTIVE'));
+      if (solved || active) {
+        const stamps = el('span', 'card-stamps');
+        if (solved) stamps.append(el('span', 'solved-stamp', 'RESOLVED'));
+        if (active) stamps.append(el('span', 'active-stamp', 'ACTIVE'));
+        top.append(stamps);
+      }
       card.append(top, el('span', 'incident-title', scenario.title || scenario.id));
       const meta = el('span', 'incident-meta');
       metaFor(scenario).forEach((value) => meta.append(el('span', 'chip', value)));
+      if (solved) {
+        meta.append(el('span', 'chip chip-solved', `✓ ${formatTime(record.bestTimeSec ?? 0)}`));
+        if (record.hintsUsed === 0) {
+          meta.append(el('span', 'chip chip-clean', '0 HINTS'));
+        }
+      }
       card.append(meta);
       card.addEventListener('click', () => showDetail(scenario));
       item.append(card);
@@ -280,6 +480,10 @@
     chips.replaceChildren();
     metaFor(scenario).forEach((value) => chips.append(el('span', 'chip', value)));
     if (scenario.id === selectedScenario) chips.append(el('span', 'chip chip-active', 'ACTIVE'));
+    const record = progressMap[scenario.id];
+    if (record && record.passed) {
+      chips.append(el('span', 'chip chip-solved', `✓ RESOLVED · ${formatTime(record.bestTimeSec ?? 0)}`));
+    }
     $('#detail-brief').textContent = scenario.brief || 'No briefing is available for this incident.';
     const objectives = $('#detail-objectives');
     objectives.replaceChildren();
@@ -305,7 +509,7 @@
 
   const isDrawerOpen = () => drawer.classList.contains('open');
 
-  const openDrawer = () => {
+  const openDrawer = (targetScenario = null) => {
     clearTimeout(backdropTimer);
     backdrop.hidden = false;
     drawer.setAttribute('aria-hidden', 'false');
@@ -314,7 +518,11 @@
     requestAnimationFrame(() => {
       backdrop.classList.add('open');
       drawer.classList.add('open');
-      showList();
+      if (targetScenario && targetScenario.id) {
+        showDetail(targetScenario);
+      } else {
+        showList();
+      }
     });
   };
 
@@ -325,6 +533,12 @@
     drawer.setAttribute('aria-hidden', 'true');
     openButton.setAttribute('aria-expanded', 'false');
     backdropTimer = setTimeout(() => { backdrop.hidden = true; }, 300);
+    if (timerPausedForIntro) {
+      timerPausedForIntro = false;
+      if (scenarioData) {
+        startTimer();
+      }
+    }
     term.focus();
   };
 
@@ -432,14 +646,95 @@
   function renderDebrief(result) {
     const root = $('#debrief');
     root.replaceChildren();
+
+    const passed = Boolean(result.passed);
+    const elapsedSec = passed ? freezeTimer() : getElapsedSeconds();
+    const elapsedStr = formatTime(elapsedSec);
+    const scoreVal = result.score ?? 0;
+    const maxScoreVal = result.maxScore ?? result.max_score ?? 0;
+    const checkItems = Array.isArray(result.checks) ? result.checks : [];
+    const collateralItems = result.collateralDamage || result.collateral_damage || [];
+    const collateralCount = collateralItems.length;
+
+    if (passed) {
+      recordSolved(selectedScenario, {
+        elapsedSec,
+        score: scoreVal,
+        maxScore: maxScoreVal,
+        hintsUsed: hintCount,
+        collateralCount,
+      });
+    }
+
     const heading = document.createElement('h2');
-    heading.textContent = result.passed ? 'After-Action Debrief · Passed' : 'After-Action Debrief';
-    heading.className = result.passed ? 'passed' : 'failed';
+    heading.textContent = passed ? 'After-Action Debrief · Passed' : 'After-Action Debrief';
+    heading.className = passed ? 'passed' : 'failed';
     root.append(heading);
 
-    const score = document.createElement('p');
-    score.textContent = `Score: ${result.score ?? 0} / ${result.maxScore ?? result.max_score ?? 0}`;
-    root.append(score);
+    const checkGrid = checkItems
+      .map((check) => (typeof check === 'object' && check && check.passed ? '🟩' : '🟥'))
+      .join('');
+    const passedChecks = checkItems.filter((check) => typeof check === 'object' && check && check.passed).length;
+    const scenarioTitle = scenarioData?.title || selectedScenario || 'Incident';
+    const shareUrl = `${location.origin}${location.pathname}?scenario=${encodeURIComponent(selectedScenario)}`;
+    const statusLabel = passed ? 'RESOLVED' : 'IN PROGRESS';
+    const checksLine = checkGrid ? `${checkGrid} (${scoreVal}/${maxScoreVal})` : `(${scoreVal}/${maxScoreVal})`;
+    const scorecardText = [
+      'Echoes of the Drowned — SOC Triage',
+      scenarioTitle,
+      `Status: ${statusLabel} | Time: ${elapsedStr} | Hints: ${hintCount} | Collateral: ${collateralCount}`,
+      `Checks: ${checksLine}`,
+      shareUrl,
+    ].join('\n');
+
+    const scorecard = el('div', passed ? 'scorecard passed-card' : 'scorecard');
+    const stats = el('div', 'scorecard-stats');
+    [
+      ['Time', elapsedStr],
+      ['Score', `${scoreVal}/${maxScoreVal}`],
+      ['Hints', String(hintCount)],
+      ['Collateral', String(collateralCount)],
+    ].forEach(([label, value]) => {
+      const pill = el('div', 'scorecard-stat');
+      pill.append(el('span', '', label), el('b', '', value));
+      stats.append(pill);
+    });
+    scorecard.append(stats);
+
+    if (checkGrid) {
+      const gridEl = el('div', 'scorecard-grid', checkGrid);
+      gridEl.setAttribute('aria-label', `${passedChecks} of ${checkItems.length} checks passed`);
+      scorecard.append(gridEl);
+    }
+
+    const actions = el('div', 'scorecard-actions');
+    const copyBtn = el('button', 'scorecard-btn', 'Copy Scorecard');
+    copyBtn.type = 'button';
+    let copyResetTimer;
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyToClipboard(scorecardText);
+      clearTimeout(copyResetTimer);
+      copyBtn.textContent = ok ? 'Copied!' : 'Copy Failed';
+      copyBtn.classList.toggle('copied', ok);
+      copyResetTimer = setTimeout(() => {
+        copyBtn.textContent = 'Copy Scorecard';
+        copyBtn.classList.remove('copied');
+      }, 2000);
+    });
+    actions.append(copyBtn);
+
+    if (passed) {
+      const nextScenario = findNextScenario();
+      if (nextScenario) {
+        const nextBtn = el('button', 'scorecard-btn primary', 'Next Incident →');
+        nextBtn.type = 'button';
+        nextBtn.addEventListener('click', () => openDrawer(nextScenario));
+        actions.append(nextBtn);
+      }
+    }
+
+    scorecard.append(actions);
+    root.append(scorecard);
 
     if (result.summary) {
       const summary = document.createElement('p');
@@ -448,17 +743,17 @@
     }
 
     const checks = document.createElement('ul');
-    (result.checks || []).forEach((check) => {
+    checkItems.forEach((check) => {
       const li = document.createElement('li');
-      const ok = typeof check === 'object' ? Boolean(check.passed) : false;
+      const ok = typeof check === 'object' && check ? Boolean(check.passed) : false;
       const label = typeof check === 'string' ? check : (check.label || check.name || '');
-      const detail = typeof check === 'object' && check.detail ? check.detail : '';
+      const detail = typeof check === 'object' && check && check.detail ? check.detail : '';
       li.textContent = `${ok ? '✓' : '✗'} ${label}${label && detail ? ' — ' : ''}${detail}`;
       checks.append(li);
     });
     root.append(checks);
 
-    (result.collateralDamage || result.collateral_damage || []).forEach((warning) => {
+    collateralItems.forEach((warning) => {
       const item = document.createElement('p');
       item.className = 'warning';
       const text = typeof warning === 'string'
@@ -486,7 +781,6 @@
     }
   });
 
-  const hadScenarioParam = new URLSearchParams(location.search).has('scenario');
   loadScenarios().finally(() => {
     connect();
     if (!hadScenarioParam) openDrawer();
@@ -495,6 +789,8 @@
   window.addEventListener('beforeunload', () => {
     manuallyClosed = true;
     clearTimeout(reconnectTimer);
+    clearInterval(timerInterval);
+    timerInterval = null;
     socket?.close();
   });
 

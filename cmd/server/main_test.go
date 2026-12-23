@@ -50,7 +50,7 @@ func TestEndToEndWebAndAct1WebSocketPlaythrough(t *testing.T) {
 	defer ts.Close()
 
 	// 1. Verify static frontend assets are served cleanly.
-	for _, asset := range []string{"/", "/style.css", "/app.js"} {
+	for _, asset := range []string{"/", "/style.css", "/app.js", "/vendor/xterm.css", "/vendor/xterm.js", "/vendor/xterm-addon-fit.js"} {
 		resp, err := http.Get(ts.URL + asset)
 		if err != nil {
 			t.Fatalf("GET %s: %v", asset, err)

@@ -1,0 +1,9 @@
+# Pinned Frontend Vendor Assets
+# Verified SHA-256 checksums for reproducible local serving (eliminates runtime CDN dependency)
+
+xterm@5.3.0
+  web/vendor/xterm.css            832f3f2c603b43ad4351ff04970150cc7a873014276db126a6065c6dd81e4872
+  web/vendor/xterm.js             f0aea0f75f48559013ae6643c2479dd737d26da42d5524e6d2b70915ae6523c7
+
+xterm-addon-fit@0.8.0
+  web/vendor/xterm-addon-fit.js   10f3194c5f17c1786fb7d5db865c1ec8539b6736a318063fd38bdaaf7c46848f
